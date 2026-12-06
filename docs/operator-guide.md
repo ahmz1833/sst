@@ -122,6 +122,9 @@ uv run python -m captioner run --device <ID_OR_NAME> --translate
     - In OBS Studio: **Sources → + → Browser**, set URL, Width `1600`, Height `260` (transparent background is built in).
   - `separate`: requires both `Live Captions` and `Live Captions FA` Text sources (select **Vazirmatn** or **Noto Sans Arabic** in OBS; `Text (FreeType 2)` is auto-shaped via `--obs-fa-shape auto`).
   - `combined`: always stacks English and Persian inside `--obs-source` (use a font with both Latin and Persian glyphs, such as `Vazirmatn` or `DejaVu Sans`).
+- **Subtitle flow (`--translate-flow`)**:
+  - `stream` *(default)*: YouTube-style flow—each newly translated sentence slides smoothly up from the bottom while previous complete sentences glide upward and dim slightly (no mid-sentence partial fragments).
+  - `sentence`: traditional one-sentence-at-a-time replacement.
 - **Model selection (`--translate-model` / `OPENROUTER_MODEL`)**:
   - Defaults to `google/gemini-2.5-flash-lite` (low-cost, fast). Override anytime with e.g. `--translate-model google/gemini-2.5-flash`.
 - **Cost & credit behavior**:

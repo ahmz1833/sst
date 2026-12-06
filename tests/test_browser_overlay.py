@@ -26,6 +26,7 @@ def test_browser_overlay_serves_html_state_and_live_sse() -> None:
             r_fa = client.get(f"{base}/fa")
             assert r_fa.status_code == 200
             assert 'dir="rtl"' in r_fa.text
+            assert "renderPersianSegments" in r_fa.text
             assert 'id="en-box"' not in r_fa.text
 
             r_state = client.get(f"{base}/state")
@@ -50,12 +51,26 @@ def test_browser_overlay_serves_html_state_and_live_sse() -> None:
         t.start()
         assert stream_ready.wait(timeout=2.0)
         time.sleep(0.05)
-        server.publish("Hello webinar.", "سلام به وبینار.", translate_enabled=True)
+        server.publish(
+            "Hello webinar.",
+            "سلام به وبینار.\nخوش آمدید.",
+            translate_enabled=True,
+            persian_segments=[
+                {"id": 1, "text": "سلام به وبینار."},
+                {"id": 2, "text": "خوش آمدید."},
+            ],
+            translate_flow="stream",
+        )
         t.join(timeout=2.0)
 
         assert len(received) >= 2
         assert received[-1]["english"] == "Hello webinar."
-        assert received[-1]["persian"] == "سلام به وبینار."
+        assert received[-1]["persian"] == "سلام به وبینار.\nخوش آمدید."
+        assert received[-1]["translate_flow"] == "stream"
+        assert received[-1]["persian_segments"] == [
+            {"id": 1, "text": "سلام به وبینار."},
+            {"id": 2, "text": "خوش آمدید."},
+        ]
         assert received[-1]["translate_enabled"] is True
     finally:
         server.stop()

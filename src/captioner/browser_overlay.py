@@ -7,7 +7,7 @@ import logging
 import queue
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Sequence
 
 
 logger = logging.getLogger(__name__)
@@ -27,7 +27,7 @@ def _build_overlay_html(mode: str) -> str:
         else ""
     )
     fa_block = (
-        '<div id="fa-box" class="caption-line fa-line" dir="rtl" lang="fa"></div>'
+        '<div id="fa-box" class="fa-stream" dir="rtl" lang="fa"></div>'
         if show_fa
         else ""
     )
@@ -60,18 +60,19 @@ def _build_overlay_html(mode: str) -> str:
   }}
   .caption-card {{
     max-width: 92vw;
-    min-width: 240px;
+    min-width: 260px;
     padding: 14px 26px;
     border-radius: 14px;
-    background: rgba(12, 15, 22, 0.84);
+    background: rgba(12, 15, 22, 0.85);
     border: 1px solid rgba(255, 255, 255, 0.14);
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
     opacity: 0;
-    transform: translateY(6px);
-    transition: opacity 140ms ease, transform 140ms ease;
+    transform: translateY(8px);
+    transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
     display: flex;
     flex-direction: column;
     gap: 8px;
+    overflow: hidden;
   }}
   .caption-card.visible {{
     opacity: 1;
@@ -82,7 +83,8 @@ def _build_overlay_html(mode: str) -> str:
     word-break: break-word;
     text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85);
   }}
-  .caption-line:empty {{
+  .caption-line:empty,
+  .fa-stream:empty {{
     display: none;
   }}
   .en-line {{
@@ -94,15 +96,29 @@ def _build_overlay_html(mode: str) -> str:
     text-align: center;
     unicode-bidi: plaintext;
   }}
-  .fa-line {{
+  .fa-stream {{
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    overflow: hidden;
+  }}
+  .fa-seg {{
     font-family: "Vazirmatn", "Noto Sans Arabic", "Noto Naskh Arabic", "Tahoma", sans-serif;
     font-size: 32px;
     font-weight: 600;
-    line-height: 1.55;
+    line-height: 1.5;
     color: {"#ffe48f" if show_en else "#ffffff"};
     text-align: center;
     direction: rtl;
     unicode-bidi: plaintext;
+    white-space: pre-wrap;
+    word-break: break-word;
+    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85);
+    will-change: transform, opacity;
+  }}
+  .fa-seg.old {{
+    opacity: 0.74;
+    font-weight: 500;
   }}
 </style>
 </head>
@@ -118,17 +134,92 @@ def _build_overlay_html(mode: str) -> str:
     const card = document.getElementById("card");
     const enBox = document.getElementById("en-box");
     const faBox = document.getElementById("fa-box");
+    const ANIM = "transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease";
+
+    function renderPersianSegments(segments, flow) {{
+      if (!faBox) return;
+      const list = Array.isArray(segments) ? segments : [];
+      if (list.length === 0) {{
+        faBox.replaceChildren();
+        return;
+      }}
+
+      // Measure existing segment positions for YouTube-style FLIP upward slide.
+      const prevTops = new Map();
+      const prevEls = new Map();
+      for (const child of faBox.children) {{
+        const id = child.dataset.segId;
+        if (id) {{
+          prevTops.set(id, child.getBoundingClientRect().top);
+          prevEls.set(id, child);
+        }}
+      }}
+
+      const nextChildren = [];
+      const newEls = [];
+      const lastIdx = list.length - 1;
+
+      list.forEach((seg, idx) => {{
+        const key = String(seg.id);
+        let el = prevEls.get(key);
+        const isNew = !el;
+        if (!el) {{
+          el = document.createElement("div");
+          el.dataset.segId = key;
+          newEls.push(el);
+        }}
+        el.textContent = seg.text || "";
+        el.className = (flow === "stream" && idx < lastIdx) ? "fa-seg old" : "fa-seg";
+        nextChildren.push(el);
+      }});
+
+      faBox.replaceChildren(...nextChildren);
+
+      // Animate existing segments sliding smoothly upward to their new positions.
+      for (const el of nextChildren) {{
+        const key = el.dataset.segId;
+        if (prevTops.has(key)) {{
+          const oldTop = prevTops.get(key);
+          const newTop = el.getBoundingClientRect().top;
+          const dy = oldTop - newTop;
+          if (Math.abs(dy) > 0.5) {{
+            el.style.transition = "none";
+            el.style.transform = `translateY(${{dy}}px)`;
+            void el.offsetHeight;
+            el.style.transition = ANIM;
+            el.style.transform = "translateY(0)";
+          }}
+        }}
+      }}
+
+      // Animate newly arrived segment gliding up from the bottom.
+      for (const el of newEls) {{
+        el.style.transition = "none";
+        el.style.opacity = "0";
+        el.style.transform = flow === "sentence" ? "translateY(10px)" : "translateY(22px)";
+        void el.offsetHeight;
+        el.style.transition = ANIM;
+        el.style.opacity = "1";
+        el.style.transform = "translateY(0)";
+      }}
+    }}
 
     function render(state) {{
       const en = (state && state.english) ? state.english : "";
       const fa = (state && state.persian) ? state.persian : "";
+      const flow = (state && state.translate_flow) ? state.translate_flow : "stream";
+      let segments = (state && Array.isArray(state.persian_segments)) ? state.persian_segments : null;
+      if (!segments) {{
+        segments = fa ? [{{ id: state ? state.revision : 1, text: fa }}] : [];
+      }}
+
       if (enBox) enBox.textContent = en;
-      if (faBox) faBox.textContent = fa;
+      renderPersianSegments(segments, flow);
 
       let hasText = false;
       if (MODE === "en") hasText = en.length > 0;
-      else if (MODE === "fa") hasText = fa.length > 0;
-      else hasText = (en.length > 0 || fa.length > 0);
+      else if (MODE === "fa") hasText = segments.length > 0;
+      else hasText = (en.length > 0 || segments.length > 0);
 
       if (hasText) card.classList.add("visible");
       else card.classList.remove("visible");
@@ -174,6 +265,8 @@ class BrowserOverlayServer:
         self._lock = threading.Lock()
         self._english = ""
         self._persian = ""
+        self._persian_segments: tuple[dict[str, Any], ...] = ()
+        self._translate_flow = "stream"
         self._translate_enabled = False
         self._revision = 0
         self._clients: set[queue.SimpleQueue[str | None]] = set()
@@ -190,39 +283,52 @@ class BrowserOverlayServer:
     def base_url(self) -> str:
         return f"http://{self.host}:{self._port}"
 
+    def _snapshot_dict_locked(self) -> dict[str, Any]:
+        return {
+            "english": self._english,
+            "persian": self._persian,
+            "persian_segments": list(self._persian_segments),
+            "translate_flow": self._translate_flow,
+            "translate_enabled": self._translate_enabled,
+            "revision": self._revision,
+        }
+
     def snapshot_json(self) -> str:
         with self._lock:
-            return json.dumps(
-                {
-                    "english": self._english,
-                    "persian": self._persian,
-                    "translate_enabled": self._translate_enabled,
-                    "revision": self._revision,
-                },
-                ensure_ascii=False,
-            )
+            return json.dumps(self._snapshot_dict_locked(), ensure_ascii=False)
 
-    def publish(self, english: str, persian: str, *, translate_enabled: bool) -> None:
+    def publish(
+        self,
+        english: str,
+        persian: str,
+        *,
+        translate_enabled: bool,
+        persian_segments: Sequence[dict[str, Any]] | None = None,
+        translate_flow: str = "stream",
+    ) -> None:
+        if persian_segments is None:
+            seg_tuple: tuple[dict[str, Any], ...] = (
+                ({"id": 1, "text": persian},) if persian else ()
+            )
+        else:
+            seg_tuple = tuple({"id": s["id"], "text": s["text"]} for s in persian_segments)
+
         with self._lock:
             if (
                 english == self._english
                 and persian == self._persian
+                and seg_tuple == self._persian_segments
+                and translate_flow == self._translate_flow
                 and translate_enabled == self._translate_enabled
             ):
                 return
             self._english = english
             self._persian = persian
+            self._persian_segments = seg_tuple
+            self._translate_flow = translate_flow
             self._translate_enabled = translate_enabled
             self._revision += 1
-            payload = json.dumps(
-                {
-                    "english": english,
-                    "persian": persian,
-                    "translate_enabled": translate_enabled,
-                    "revision": self._revision,
-                },
-                ensure_ascii=False,
-            )
+            payload = json.dumps(self._snapshot_dict_locked(), ensure_ascii=False)
             clients = list(self._clients)
         for q in clients:
             q.put(payload)
@@ -231,15 +337,7 @@ class BrowserOverlayServer:
         q: queue.SimpleQueue[str | None] = queue.SimpleQueue()
         with self._lock:
             self._clients.add(q)
-            initial = json.dumps(
-                {
-                    "english": self._english,
-                    "persian": self._persian,
-                    "translate_enabled": self._translate_enabled,
-                    "revision": self._revision,
-                },
-                ensure_ascii=False,
-            )
+            initial = json.dumps(self._snapshot_dict_locked(), ensure_ascii=False)
         return (q, initial)
 
     def _unregister_client(self, q: queue.SimpleQueue[str | None]) -> None:

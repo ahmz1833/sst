@@ -68,19 +68,45 @@ def test_translation_clause_buffer_batches_until_endpoint_or_sentence() -> None:
 
 
 def test_translation_state_expiry_and_session_isolation() -> None:
-    st = TranslationState(line_width=52, max_lines=3, hold_seconds=5.0)
-    u1 = st.apply_translation(1, "سلام به همه", now=1.0)
+    st = TranslationState(line_width=52, max_lines=3, hold_seconds=5.0, flow_mode="stream")
+    u1 = st.apply_translation(1, "سلام به همه دوستان.", now=1.0)
     assert u1.changed is True
-    assert u1.display == "سلام به همه"
+    assert u1.display == "سلام به همه دوستان."
+    assert len(st.segments) == 1
+    seg1_id = st.segments[0].id
+
+    # Second sentence keeps first sentence as an intact separate segment above it (no mid-sentence merging).
+    u2 = st.apply_translation(1, "امروز درباره هوش مصنوعی صحبت می‌کنیم.", now=2.0)
+    assert u2.changed is True
+    assert len(st.segments) == 2
+    assert st.segments[0].id == seg1_id
+    assert st.segments[0].text == "سلام به همه دوستان."
+    assert st.segments[1].text == "امروز درباره هوش مصنوعی صحبت می‌کنیم."
+    assert st.display == "سلام به همه دوستان.\nامروز درباره هوش مصنوعی صحبت می‌کنیم."
+
+    # Pushing enough lines drops oldest complete segment cleanly without leaving half-fragments.
+    st.apply_translation(1, "این یک جمله جدید سوم است.", now=3.0)
+    st.apply_translation(1, "و این جمله چهارم است که جایگزین می‌شود.", now=4.0)
+    assert all(s.id != seg1_id for s in st.segments)
 
     # Stale session ignored.
-    assert st.apply_translation(99, "متن قدیمی", now=1.5).changed is False
+    assert st.apply_translation(99, "متن قدیمی", now=4.5).changed is False
 
-    # Hold expires at 6.0s.
-    assert st.poll(5.9).changed is False
-    expired = st.poll(6.0)
+    # Hold expires at 9.0s.
+    assert st.poll(8.9).changed is False
+    expired = st.poll(9.0)
     assert expired.changed is True
     assert expired.display == ""
+    assert st.segments == ()
+
+
+def test_translation_state_sentence_flow_replaces_cleanly() -> None:
+    st = TranslationState(line_width=52, max_lines=3, hold_seconds=5.0, flow_mode="sentence")
+    st.apply_translation(1, "جمله اول.", now=1.0)
+    assert st.display == "جمله اول."
+    st.apply_translation(1, "جمله دوم.", now=2.0)
+    assert st.display == "جمله دوم."
+    assert len(st.segments) == 1
 
 
 def test_openrouter_translator_payload_context_and_errors() -> None:

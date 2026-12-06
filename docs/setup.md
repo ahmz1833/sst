@@ -112,7 +112,7 @@ uv run python -m captioner gui
 ```
 1. Select your **Device** (or type `app:chrome` / `monitor:@DEFAULT_MONITOR@`).
 2. Optionally browse for a **Keyterms** file (`keyterms.example.txt`) containing webinar names, acronyms, and jargon.
-3. Check **Enable simultaneous English → Persian captions** if translating, and pick or type any OpenRouter model (default: `google/gemini-2.5-flash-lite`).
+3. Check **Enable simultaneous English → Persian captions** if translating, and pick or type any OpenRouter model (default: `google/gemini-2.5-flash-lite`). You can choose **Flow**: `stream` (YouTube-style upward sliding animation, default) or `sentence` (one sentence at a time).
 4. Click **Check Device & OBS (Private Meter)** to verify OBS + audio before going live.
 5. Click **▶ Start Live**. Use **✕ Clear** to wipe visible captions anytime and **■ Stop** when done.
 

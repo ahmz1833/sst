@@ -112,7 +112,7 @@ uv run python -m captioner gui
 ```
 1. در بخش **Device** منبع صدا را انتخاب کنید (یا مثلاً `app:chrome` را تایپ کنید).
 2. در صورت داشتن واژه‌نامه اصطلاحات تخصصی وبینار، فایل **Keyterms** (مانند `keyterms.example.txt`) را انتخاب کنید.
-3. تیک **Enable simultaneous English → Persian captions** را بزنید و در صورت نیاز مدل OpenRouter را انتخاب یا تایپ کنید (پیش‌فرض: `google/gemini-2.5-flash-lite`).
+3. تیک **Enable simultaneous English → Persian captions** را بزنید و در صورت نیاز مدل OpenRouter را انتخاب یا تایپ کنید (پیش‌فرض: `google/gemini-2.5-flash-lite`). همچنین در بخش **Flow** می‌توانید بین `stream` (انیمیشن روان به سبک یوتیوب با حرکت جملات قبلی به بالا، پیش‌فرض) و `sentence` (نمایش تک‌جمله‌ای) انتخاب کنید.
 4. برای کپی آدرس Browser Source در OBS از دکمه‌های **Copy FA** یا **Copy Dual** استفاده کنید.
 5. ابتدا **Check Device & OBS** را بزنید و سپس روی **▶ Start Live** کلیک کنید. با **✕ Clear** می‌توانید هر زمان متن روی صفحه را پاک کنید و با **■ Stop** برنامه را متوقف کنید.
 

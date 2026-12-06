@@ -113,8 +113,20 @@ class CaptionPipeline:
         with self._lock:
             en = self.state.display
             fa = self.translation_state.display if self.translation_state is not None else ""
+            segs = (
+                [{"id": s.id, "text": s.text} for s in self.translation_state.segments]
+                if self.translation_state is not None
+                else []
+            )
+            flow = self.translation_state.flow_mode if self.translation_state is not None else "stream"
             tr_enabled = self._translate_mode != "off"
-        self._browser_overlay.publish(en, fa, translate_enabled=tr_enabled)
+        self._browser_overlay.publish(
+            en,
+            fa,
+            translate_enabled=tr_enabled,
+            persian_segments=segs,
+            translate_flow=flow,
+        )
 
     def _format_fa_for_obs(self, text: str) -> str:
         if self._shape_fa_for_obs and text:
@@ -543,6 +555,7 @@ class LiveSessionController:
                 line_width=self.config.translate_line_width,
                 max_lines=self.config.translate_max_lines,
                 hold_seconds=fa_hold,
+                flow_mode=self.config.translate_flow,
             )
             clause_buffer = TranslationClauseBuffer()
 

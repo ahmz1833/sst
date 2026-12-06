@@ -27,6 +27,7 @@ from captioner.config import (
     DEFAULT_OBS_HOST,
     DEFAULT_OBS_PORT,
     DEFAULT_OBS_SOURCE,
+    DEFAULT_TRANSLATE_FLOW,
     DEFAULT_TRANSLATE_LINE_WIDTH,
     DEFAULT_TRANSLATE_MODE,
     DEFAULT_TRANSLATE_MODEL,
@@ -139,6 +140,7 @@ def build_config_from_fields(
     translate_mode: str,
     translate_obs_source: str,
     translate_line_width_raw: str,
+    translate_flow: str = DEFAULT_TRANSLATE_FLOW,
     browser_port: int | None = DEFAULT_BROWSER_PORT,
 ) -> CaptionerConfig:
     """Validate GUI input fields and build a CaptionerConfig."""
@@ -187,6 +189,9 @@ def build_config_from_fields(
     mode = translate_mode.strip() or DEFAULT_TRANSLATE_MODE
     if mode not in ("auto", "browser", "separate", "combined"):
         raise ConfigError(f"Invalid translate mode '{mode}'.")
+    flow = translate_flow.strip() or DEFAULT_TRANSLATE_FLOW
+    if flow not in ("stream", "sentence"):
+        raise ConfigError(f"Invalid translate flow '{flow}'.")
 
     return CaptionerConfig(
         device=device,
@@ -203,6 +208,7 @@ def build_config_from_fields(
         translate_obs_source=fa_source,
         translate_mode=mode,
         translate_line_width=fa_width,
+        translate_flow=flow,
         browser_port=browser_port,
     )
 
@@ -281,6 +287,7 @@ class CaptionerApp:
             value=cfg.translate_obs_source if cfg else os.environ.get("OBS_TRANSLATION_SOURCE", DEFAULT_TRANSLATE_OBS_SOURCE)
         )
         self.var_translate_width = tk.StringVar(value=str(cfg.translate_line_width if cfg else DEFAULT_TRANSLATE_LINE_WIDTH))
+        self.var_translate_flow = tk.StringVar(value=cfg.translate_flow if cfg else DEFAULT_TRANSLATE_FLOW)
 
         self._configure_window_and_styles()
         self._build_layout()
@@ -569,8 +576,20 @@ class CaptionerApp:
         self.entry_fa_width.grid(row=2, column=3, sticky="ew", pady=4)
 
         ttk.Label(tr_card, text="FA Source").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 8))
-        self.entry_fa_source = ttk.Entry(tr_card, textvariable=self.var_translate_source)
-        self.entry_fa_source.grid(row=3, column=1, columnspan=3, sticky="ew", pady=4)
+        fa_src_row = ttk.Frame(tr_card, style="Card.TFrame")
+        fa_src_row.grid(row=3, column=1, columnspan=3, sticky="ew", pady=4)
+        fa_src_row.columnconfigure(0, weight=1)
+        self.entry_fa_source = ttk.Entry(fa_src_row, textvariable=self.var_translate_source)
+        self.entry_fa_source.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ttk.Label(fa_src_row, text="Flow").grid(row=0, column=1, sticky="w", padx=(0, 6))
+        self.combo_flow = ttk.Combobox(
+            fa_src_row,
+            textvariable=self.var_translate_flow,
+            values=("stream", "sentence"),
+            state="readonly",
+            width=9,
+        )
+        self.combo_flow.grid(row=0, column=2, sticky="e")
 
         browser_port = self._browser_port if self._browser_port is not None else DEFAULT_BROWSER_PORT
         self._browser_dual_url = f"http://127.0.0.1:{browser_port}/"
@@ -828,6 +847,7 @@ class CaptionerApp:
         tr_ro = "readonly" if (tr_enabled and not live) else "disabled"
         self.combo_model.configure(state=tr_state)
         self.combo_mode.configure(state=tr_ro)
+        self.combo_flow.configure(state=tr_ro)
         self.entry_fa_width.configure(state=tr_state)
         self.entry_fa_source.configure(state=tr_state)
         self.chk_translate.configure(state="disabled" if live else "normal")
@@ -853,6 +873,7 @@ class CaptionerApp:
             translate_mode=self.var_translate_mode.get(),
             translate_obs_source=self.var_translate_source.get(),
             translate_line_width_raw=self.var_translate_width.get(),
+            translate_flow=self.var_translate_flow.get(),
             browser_port=self._browser_port,
         )
 

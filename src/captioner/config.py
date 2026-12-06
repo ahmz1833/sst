@@ -18,6 +18,7 @@ DEFAULT_TRANSLATE_MODEL = "google/gemini-2.5-flash-lite"
 DEFAULT_TRANSLATE_MODE = "auto"
 DEFAULT_TRANSLATE_LINE_WIDTH = 52
 DEFAULT_TRANSLATE_MAX_LINES = 3
+DEFAULT_TRANSLATE_FLOW = "stream"
 DEFAULT_OBS_FA_SHAPE = "auto"
 DEFAULT_BROWSER_HOST = "127.0.0.1"
 DEFAULT_BROWSER_PORT = 8765
@@ -65,6 +66,7 @@ class CaptionerConfig:
     translate_line_width: int = DEFAULT_TRANSLATE_LINE_WIDTH
     translate_max_lines: int = DEFAULT_TRANSLATE_MAX_LINES
     translate_hold_seconds: float | None = None
+    translate_flow: str = DEFAULT_TRANSLATE_FLOW
     obs_fa_shape: str = DEFAULT_OBS_FA_SHAPE
     browser_port: int | None = DEFAULT_BROWSER_PORT
 

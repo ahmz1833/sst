@@ -90,6 +90,15 @@ def format_persian_caption(tokens: Sequence[str], line_width: int = 42, max_line
     return "\n".join(fixed_lines)
 
 
+@dataclass(frozen=True)
+class TranslationSegment:
+    """A single discrete translated Persian subtitle segment with a stable ID for UI animation."""
+
+    id: int
+    text: str
+    line_count: int
+
+
 class TranslationState:
     """Deterministic display state for translated Persian captions (no I/O or wall clock)."""
 
@@ -99,7 +108,8 @@ class TranslationState:
         line_width: int = 52,
         max_lines: int = 3,
         hold_seconds: float = 5.0,
-        max_committed_words: int = 120,
+        flow_mode: str = "stream",
+        max_segments: int = 4,
     ) -> None:
         if line_width < 1:
             raise ValueError("line_width must be >= 1")
@@ -107,13 +117,18 @@ class TranslationState:
             raise ValueError("max_lines must be >= 1")
         if hold_seconds <= 0:
             raise ValueError("hold_seconds must be > 0")
+        if flow_mode not in ("stream", "sentence"):
+            raise ValueError("flow_mode must be 'stream' or 'sentence'")
 
         self.line_width = line_width
         self.max_lines = max_lines
         self.hold_seconds = hold_seconds
+        self.flow_mode = flow_mode
+        self.max_segments = max(1, max_segments)
         self._session_id: int = 1
         self._revision: int = 0
-        self._committed_words: collections.deque[str] = collections.deque(maxlen=max_committed_words)
+        self._next_segment_id: int = 0
+        self._segments: collections.deque[TranslationSegment] = collections.deque()
         self._display: str = ""
         self._clear_at: float | None = None
         self._timer_revision: int | None = None
@@ -130,8 +145,12 @@ class TranslationState:
     def display(self) -> str:
         return self._display
 
+    @property
+    def segments(self) -> tuple[TranslationSegment, ...]:
+        return tuple(self._segments)
+
     def apply_translation(self, session_id: int, persian_text: str, now: float) -> StateUpdate:
-        """Append a newly translated Persian segment if it belongs to the active session."""
+        """Append (stream) or replace (sentence) a translated Persian segment without fragmenting sentences."""
         if session_id != self._session_id:
             return self._no_change()
 
@@ -140,14 +159,34 @@ class TranslationState:
         if not words:
             return self._no_change()
 
-        prev_display = self._display
-        self._committed_words.extend(words)
-        new_display = format_persian_caption(
-            list(self._committed_words),
+        formatted = format_persian_caption(
+            words,
             line_width=self.line_width,
             max_lines=self.max_lines,
         )
-        changed = new_display != prev_display
+        if not formatted:
+            return self._no_change()
+
+        prev_display = self._display
+        self._next_segment_id += 1
+        seg = TranslationSegment(
+            id=self._next_segment_id,
+            text=formatted,
+            line_count=len(formatted.splitlines()),
+        )
+
+        if self.flow_mode == "sentence":
+            self._segments.clear()
+            self._segments.append(seg)
+        else:
+            self._segments.append(seg)
+            while len(self._segments) > self.max_segments:
+                self._segments.popleft()
+            while len(self._segments) > 1 and sum(s.line_count for s in self._segments) > self.max_lines:
+                self._segments.popleft()
+
+        new_display = "\n".join(s.text for s in self._segments)
+        changed = new_display != prev_display or self.flow_mode == "sentence"
         if changed:
             self._display = new_display
             self._revision += 1
@@ -182,8 +221,8 @@ class TranslationState:
         return self._clear_buffers(force_bump=True)
 
     def _clear_buffers(self, *, force_bump: bool) -> StateUpdate:
-        was_non_empty = bool(self._display or self._committed_words)
-        self._committed_words.clear()
+        was_non_empty = bool(self._display or self._segments)
+        self._segments.clear()
         self._display = ""
         self._clear_at = None
         self._timer_revision = None

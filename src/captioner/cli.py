@@ -27,6 +27,7 @@ from captioner.config import (
     DEFAULT_OBS_HOST,
     DEFAULT_OBS_PORT,
     DEFAULT_OBS_SOURCE,
+    DEFAULT_TRANSLATE_FLOW,
     DEFAULT_TRANSLATE_LINE_WIDTH,
     DEFAULT_TRANSLATE_MAX_LINES,
     DEFAULT_TRANSLATE_MODE,
@@ -127,6 +128,15 @@ def _add_translation_args(parser: argparse.ArgumentParser, *, include_layout: bo
             type=float,
             default=None,
             help="Seconds to hold translated Persian captions (defaults to max(--hold-seconds, 5.0)).",
+        )
+        parser.add_argument(
+            "--translate-flow",
+            choices=("stream", "sentence"),
+            default=DEFAULT_TRANSLATE_FLOW,
+            help=(
+                "Persian subtitle flow style: 'stream' slides previous sentences upward like "
+                "YouTube Live captions; 'sentence' shows one complete sentence at a time (default: stream)."
+            ),
         )
         parser.add_argument(
             "--obs-fa-shape",
@@ -431,6 +441,7 @@ def _cmd_run(
         translate_line_width=args.translate_line_width,
         translate_max_lines=args.translate_max_lines,
         translate_hold_seconds=args.translate_hold_seconds,
+        translate_flow=args.translate_flow,
         obs_fa_shape=args.obs_fa_shape,
         browser_port=browser_port,
     )
@@ -507,6 +518,7 @@ def main(
                 translate_line_width=args.translate_line_width,
                 translate_max_lines=args.translate_max_lines,
                 translate_hold_seconds=args.translate_hold_seconds,
+                translate_flow=args.translate_flow,
                 obs_fa_shape=args.obs_fa_shape,
                 browser_port=browser_port,
             )
