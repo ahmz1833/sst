@@ -219,3 +219,49 @@ def test_obs_reconnect_publishes_only_current_display_including_empty_after_expi
     assert writer.connected is True
     assert writer.step() is True  # Publish current display ("").
     assert transport.sent_texts == [""]
+
+
+def test_obs_transport_refreshes_matching_local_browser_sources() -> None:
+    refreshed_calls: list[tuple[str, str]] = []
+
+    class MockReqClient:
+        def __init__(self, **kwargs) -> None:
+            del kwargs
+
+        def get_input_list(self, kind: str | None = None):
+            assert kind == "browser_source"
+            return SimpleNamespace(
+                inputs=[
+                    {"inputName": "Captions EN Browser"},
+                    {"inputName": "Captions FA Browser"},
+                    {"inputName": "Other Browser"},
+                    {"inputName": "Remote Browser"},
+                ]
+            )
+
+        def get_input_settings(self, name: str):
+            urls = {
+                "Captions EN Browser": "http://127.0.0.1:8765/en?style=utterance",
+                "Captions FA Browser": "http://localhost:8765/fa",
+                "Other Browser": "http://127.0.0.1:9999/",
+                "Remote Browser": "https://example.com/widget",
+            }
+            return SimpleNamespace(input_kind="browser_source", input_settings={"url": urls[name]})
+
+        def press_input_properties_button(self, input_name: str, prop_name: str) -> None:
+            refreshed_calls.append((input_name, prop_name))
+
+        def disconnect(self) -> None:
+            pass
+
+    with patch("captioner.obs_client.obs.ReqClient", MockReqClient):
+        transport = OBSWebSocketTransport("127.0.0.1", 4455, "secret")
+        transport.connect()
+        refreshed = transport.refresh_browser_sources(8765)
+        transport.close()
+
+    assert refreshed == ["Captions EN Browser", "Captions FA Browser"]
+    assert refreshed_calls == [
+        ("Captions EN Browser", "refreshnocache"),
+        ("Captions FA Browser", "refreshnocache"),
+    ]

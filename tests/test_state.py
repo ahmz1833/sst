@@ -218,3 +218,52 @@ def test_session_reset_and_operator_clear_invalidate_stale_events() -> None:
     assert cleared.changed is True
     assert cleared.display == ""
     assert cleared.revision > rev_before
+
+
+def test_caption_state_tracks_word_ids_and_utterances() -> None:
+    state = CaptionState(line_width=42, hold_seconds=3.0)
+
+    # Interim words populate provisional_words without minting committed IDs.
+    state.apply_transcript(
+        TranscriptEvent(session_id=1, text="Hello world", is_final=False, start=0.0, duration=0.4),
+        now=1.0,
+    )
+    assert state.committed_entries == ()
+    assert state.provisional_words == ("Hello", "world")
+    assert state.utterance_id == 1
+
+    # Final commits unique monotonic IDs and speech_final marks utterance complete.
+    state.apply_transcript(
+        TranscriptEvent(session_id=1, text="Hello world.", is_final=True, speech_final=True, start=0.0, duration=0.6),
+        now=1.5,
+    )
+    assert state.committed_entries == ((1, "Hello"), (2, "world."))
+    assert state.utterance_entries == ((1, "Hello"), (2, "world."))
+    assert state.provisional_words == ()
+
+    # Starting the next utterance rotates utterance_id and clears old utterance_entries,
+    # while committed_entries keeps the rolling history.
+    state.apply_transcript(
+        TranscriptEvent(session_id=1, text="Next", is_final=False, start=2.0, duration=0.2),
+        now=2.0,
+    )
+    assert state.utterance_id == 2
+    assert state.utterance_entries == ()
+    assert state.provisional_words == ("Next",)
+    assert state.committed_entries == ((1, "Hello"), (2, "world."))
+
+    state.apply_transcript(
+        TranscriptEvent(session_id=1, text="Next sentence.", is_final=True, speech_final=False, start=2.0, duration=0.7),
+        now=2.5,
+    )
+    assert state.committed_entries == ((1, "Hello"), (2, "world."), (3, "Next"), (4, "sentence."))
+    assert state.utterance_entries == ((3, "Next"), (4, "sentence."))
+
+    # UtteranceEndEvent closes the utterance so the next interim opens utterance 3.
+    state.apply_utterance_end(UtteranceEndEvent(session_id=1, last_word_end=2.7), now=2.8)
+    state.apply_transcript(
+        TranscriptEvent(session_id=1, text="Third", is_final=False, start=3.2, duration=0.2),
+        now=3.2,
+    )
+    assert state.utterance_id == 3
+    assert state.utterance_entries == ()

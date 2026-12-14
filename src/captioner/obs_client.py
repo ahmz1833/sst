@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
@@ -165,6 +166,42 @@ class OBSWebSocketTransport:
                 raise OBSConnectionError(f"OBS SetInputSettings failed: {exc}") from exc
             except Exception as exc:
                 raise OBSConnectionError(f"OBS SetInputSettings failed ({type(exc).__name__}): {exc}") from exc
+
+    def refresh_browser_sources(self, port: int) -> list[str]:
+        """Trigger OBS's Refresh button on any Browser Source pointing at our local overlay port."""
+        refreshed: list[str] = []
+        with self._io_lock:
+            client = self._client
+            if client is None:
+                return refreshed
+            try:
+                resp = client.get_input_list(kind="browser_source")
+            except Exception as exc:
+                logger.debug("Skipping OBS Browser Source auto-refresh (GetInputList failed: %s).", exc)
+                return refreshed
+
+            inputs = getattr(resp, "inputs", None) or []
+            for item in inputs:
+                if isinstance(item, dict):
+                    name = item.get("inputName") or item.get("input_name")
+                else:
+                    name = getattr(item, "inputName", None) or getattr(item, "input_name", None)
+                if not name:
+                    continue
+                try:
+                    settings_resp = client.get_input_settings(name)
+                    settings = getattr(settings_resp, "input_settings", None) or {}
+                    url = str(settings.get("url", "") or "").strip()
+                    if not url:
+                        continue
+                    parsed = urllib.parse.urlsplit(url)
+                    host = (parsed.hostname or "").lower()
+                    if parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1") and parsed.port == port:
+                        client.press_input_properties_button(name, "refreshnocache")
+                        refreshed.append(str(name))
+                except Exception as exc:
+                    logger.debug("Unable to refresh OBS Browser Source '%s': %s", name, exc)
+        return refreshed
 
     def close(self) -> None:
         with self._io_lock:

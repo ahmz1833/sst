@@ -122,8 +122,13 @@ class CaptionState:
 
         self._session_id: int = 1
         self._revision: int = 0
+        self._next_word_id: int = 0
         self._committed_words: deque[str] = deque(maxlen=max_committed_words)
+        self._committed_entries: deque[tuple[int, str]] = deque(maxlen=max_committed_words)
         self._provisional_words: list[str] = []
+        self._utterance_id: int = 1
+        self._utterance_entries: deque[tuple[int, str]] = deque(maxlen=max_committed_words)
+        self._utterance_ended: bool = False
         self._display: str = ""
 
         # Segment deduplication and ordering within the active session.
@@ -150,6 +155,18 @@ class CaptionState:
     @property
     def committed_words(self) -> tuple[str, ...]:
         return tuple(self._committed_words)
+
+    @property
+    def committed_entries(self) -> tuple[tuple[int, str], ...]:
+        return tuple(self._committed_entries)
+
+    @property
+    def utterance_id(self) -> int:
+        return self._utterance_id
+
+    @property
+    def utterance_entries(self) -> tuple[tuple[int, str], ...]:
+        return tuple(self._utterance_entries)
 
     @property
     def provisional_words(self) -> tuple[str, ...]:
@@ -190,7 +207,11 @@ class CaptionState:
     def _clear_buffers(self) -> StateUpdate:
         was_non_empty = bool(self._display or self._committed_words or self._provisional_words)
         self._committed_words.clear()
+        self._committed_entries.clear()
         self._provisional_words.clear()
+        self._utterance_entries.clear()
+        self._utterance_ended = False
+        self._utterance_id += 1
         self._clear_at = None
         self._timer_revision = None
         self._display = ""
@@ -229,11 +250,22 @@ class CaptionState:
                 if not is_new:
                     # Duplicate final event: do not commit words twice.
                     if event.speech_final:
+                        self._utterance_ended = True
                         self._arm_timer(now, self.hold_seconds)
                     return self._no_change()
 
+                if self._utterance_ended:
+                    self._utterance_id += 1
+                    self._utterance_entries.clear()
+                    self._utterance_ended = False
+
                 self._provisional_words.clear()
                 self._committed_words.extend(words)
+                for w in words:
+                    self._next_word_id += 1
+                    entry = (self._next_word_id, w)
+                    self._committed_entries.append(entry)
+                    self._utterance_entries.append(entry)
                 committed_text = " ".join(words)
                 self._committed_until = max(self._committed_until, event.start + event.duration)
             else:
@@ -249,6 +281,8 @@ class CaptionState:
                 self._revision += 1
 
             if event.speech_final:
+                if self._has_visible_content():
+                    self._utterance_ended = True
                 self._arm_timer(now, self.hold_seconds)
             elif words:
                 self._arm_timer(now, self.inactivity_seconds)
@@ -279,6 +313,10 @@ class CaptionState:
                 return self._no_change()
             self._provisional_words.clear()
         else:
+            if self._utterance_ended:
+                self._utterance_id += 1
+                self._utterance_entries.clear()
+                self._utterance_ended = False
             if words == self._provisional_words:
                 # Refresh inactivity timer while speaker is active even if text matches.
                 self._arm_timer(now, self.inactivity_seconds)
@@ -307,6 +345,7 @@ class CaptionState:
         if event.session_id != self._session_id:
             return self._no_change()
         if self._has_visible_content():
+            self._utterance_ended = True
             self._arm_timer(now, self.hold_seconds)
         return self._no_change()
 
@@ -333,7 +372,11 @@ class CaptionState:
         del now
         was_non_empty = bool(self._display or self._committed_words or self._provisional_words)
         self._committed_words.clear()
+        self._committed_entries.clear()
         self._provisional_words.clear()
+        self._utterance_entries.clear()
+        self._utterance_ended = False
+        self._utterance_id += 1
         self._clear_at = None
         self._timer_revision = None
         self._display = ""

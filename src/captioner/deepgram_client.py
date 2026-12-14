@@ -6,9 +6,12 @@ import logging
 import random
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
+import websockets.sync.client as websockets_sync_client
+from websockets.uri import parse_uri as parse_ws_uri
 from deepgram import DeepgramClient
 from deepgram.core.api_error import ApiError
 from deepgram.core.events import EventType
@@ -22,6 +25,7 @@ from deepgram.listen.v1.types import (
 
 from captioner.audio import BoundedAudioQueue
 from captioner.config import redact_secrets
+from captioner.proxy import ParsedProxy, build_httpx_client, open_socks5_socket, parse_proxy_url
 from captioner.state import TranscriptEvent, UtteranceEndEvent
 
 
@@ -128,15 +132,76 @@ class DeepgramConnector(Protocol):
     def connect(self, **options: Any) -> Any: ...
 
 
+_proxy_local = threading.local()
+
+
+def _deepgram_transport_factory(url: str, headers: dict[str, str]) -> Any:
+    """Open a Deepgram WebSocket directly or via the configured HTTP/SOCKS5 proxy."""
+    proxy_cfg: ParsedProxy | None = getattr(_proxy_local, "proxy", None)
+    if proxy_cfg is None:
+        return websockets_sync_client.connect(url, additional_headers=headers, proxy=None, legacy=True)
+    if proxy_cfg.is_http:
+        return websockets_sync_client.connect(url, additional_headers=headers, proxy=proxy_cfg.url, legacy=True)
+
+    ws_uri = parse_ws_uri(url)
+    sock = open_socks5_socket(proxy_cfg, ws_uri.host, ws_uri.port, timeout=10.0)
+    try:
+        return websockets_sync_client.connect(
+            url, additional_headers=headers, sock=sock, proxy=None, legacy=True
+        )
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
 class SDKDeepgramConnector:
     """Production Deepgram connector wrapping deepgram-sdk v7 DeepgramClient."""
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        proxy: ParsedProxy | str | None = None,
+        environment: Any | None = None,
+    ) -> None:
         self._api_key = api_key
-        self._client = DeepgramClient(api_key=api_key)
+        self._proxy: ParsedProxy | None = parse_proxy_url(proxy) if isinstance(proxy, str) else proxy
+        self._httpx_client = build_httpx_client(self._proxy, timeout_seconds=60.0)
+        client_kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "transport_factory": _deepgram_transport_factory,
+            "httpx_client": self._httpx_client,
+        }
+        if environment is not None:
+            client_kwargs["environment"] = environment
+        self._client = DeepgramClient(**client_kwargs)
 
+    @contextmanager
     def connect(self, **options: Any) -> Any:
-        return self._client.listen.v1.connect(**options)
+        prev = getattr(_proxy_local, "proxy", None)
+        _proxy_local.proxy = self._proxy
+        cm = self._client.listen.v1.connect(**options)
+        try:
+            sock = cm.__enter__()
+        except BaseException as exc:
+            _proxy_local.proxy = prev
+            if not cm.__exit__(type(exc), exc, exc.__traceback__):
+                raise
+            return
+        _proxy_local.proxy = prev
+        try:
+            yield sock
+        except BaseException as exc:
+            if not cm.__exit__(type(exc), exc, exc.__traceback__):
+                raise
+        else:
+            cm.__exit__(None, None, None)
+
+    def close(self) -> None:
+        self._httpx_client.close()
 
 
 def build_listen_options(

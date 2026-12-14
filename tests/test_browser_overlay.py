@@ -29,9 +29,19 @@ def test_browser_overlay_serves_html_state_and_live_sse() -> None:
             assert "renderPersianSegments" in r_fa.text
             assert 'id="en-box"' not in r_fa.text
 
+            r_en = client.get(f"{base}/en")
+            assert r_en.status_code == 200
+            assert 'id="en-box"' in r_en.text
+            assert 'id="en-track"' in r_en.text
+            assert 'id="fa-box"' not in r_en.text
+            for style_name in ("combined", "broadcast", "word-reveal", "utterance"):
+                assert style_name in r_en.text
+            assert "visibilitychange" in r_en.text
+
             r_state = client.get(f"{base}/state")
             assert r_state.status_code == 200
             assert r_state.json()["english"] == ""
+            assert r_state.json()["english_style"] == "combined"
 
         # Verify SSE pushes live updates immediately.
         received: list[dict] = []
@@ -60,11 +70,26 @@ def test_browser_overlay_serves_html_state_and_live_sse() -> None:
                 {"id": 2, "text": "خوش آمدید."},
             ],
             translate_flow="stream",
+            english_words=[(1, "Hello"), (2, "webinar.")],
+            english_provisional=["welcome"],
+            english_utterance_id=4,
+            english_utterance_words=[(2, "webinar.")],
+            english_style="word-reveal",
+            english_max_lines=3,
         )
         t.join(timeout=2.0)
 
         assert len(received) >= 2
         assert received[-1]["english"] == "Hello webinar."
+        assert received[-1]["english_words"] == [
+            {"id": 1, "text": "Hello"},
+            {"id": 2, "text": "webinar."},
+        ]
+        assert received[-1]["english_provisional"] == ["welcome"]
+        assert received[-1]["english_utterance_id"] == 4
+        assert received[-1]["english_utterance_words"] == [{"id": 2, "text": "webinar."}]
+        assert received[-1]["english_style"] == "word-reveal"
+        assert received[-1]["english_max_lines"] == 3
         assert received[-1]["persian"] == "سلام به وبینار.\nخوش آمدید."
         assert received[-1]["translate_flow"] == "stream"
         assert received[-1]["persian_segments"] == [

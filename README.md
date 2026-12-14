@@ -43,7 +43,8 @@ uv run python -m captioner run --device <ID_OR_NAME> --keyterms-file keyterms.ex
 uv run python -m captioner run --device <ID_OR_NAME> --translate
 ```
 
-For clean Persian RTL rendering in OBS Studio on Linux, add an **OBS Browser Source** pointing to:
+For clean HTML subtitles in OBS Studio (alongside your `Live Captions` Text source), add an **OBS Browser Source** pointing to:
+- `http://127.0.0.1:8765/en` — English-only HTML overlay (styles via `--browser-en-style`: `combined`, `broadcast`, `word-reveal`, `utterance`)
 - `http://127.0.0.1:8765/fa` — Persian RTL overlay (`Vazirmatn`, while English stays in your `Live Captions` Text source)
 - `http://127.0.0.1:8765/` — Dual English + Persian overlay in one Browser Source
 
@@ -53,6 +54,19 @@ To change the translation model later or select a layout mode (`auto`, `browser`
 uv run python -m captioner run --device <ID_OR_NAME> --translate \
   --translate-model google/gemini-2.5-flash-lite \
   --translate-mode browser
+```
+
+7. Optional: route Deepgram and/or OpenRouter API calls through an HTTP, HTTPS, or SOCKS5 proxy (via `--proxy`, `--proxy-apis`, `--deepgram-proxy`, `--openrouter-proxy`, or `.env` variables `PROXY_URL`, `PROXY_APIS`, `DEEPGRAM_PROXY`, `OPENROUTER_PROXY`):
+
+```bash
+# Route only Deepgram through SOCKS5 while keeping OpenRouter direct:
+uv run python -m captioner run --device <ID_OR_NAME> --translate \
+  --proxy socks5://127.0.0.1:1080 --proxy-apis deepgram
+
+# Or use separate proxies per API:
+uv run python -m captioner run --device <ID_OR_NAME> --translate \
+  --deepgram-proxy socks5://127.0.0.1:1080 \
+  --openrouter-proxy http://127.0.0.1:7890
 ```
 
 Type `c` + Enter to clear visible captions, or press `Ctrl+C` for a bounded final clear and clean shutdown.

@@ -14,6 +14,7 @@ import httpx
 from bidi.algorithm import get_display
 
 from captioner.config import DEFAULT_TRANSLATE_MODEL, redact_secrets
+from captioner.proxy import ParsedProxy, build_httpx_client
 from captioner.state import StateUpdate, wrap_caption
 
 
@@ -349,13 +350,14 @@ class OpenRouterTranslator:
         timeout_seconds: float = 10.0,
         endpoint_url: str = OPENROUTER_CHAT_URL,
         http_client: httpx.Client | None = None,
+        proxy: ParsedProxy | str | None = None,
     ) -> None:
         self._api_key = api_key
         self.model = model
         self.keyterms = tuple(keyterms)
         self.endpoint_url = endpoint_url
         self._owns_client = http_client is None
-        self._client = http_client or httpx.Client(timeout=timeout_seconds)
+        self._client = http_client or build_httpx_client(proxy, timeout_seconds=timeout_seconds)
 
     def translate(
         self,

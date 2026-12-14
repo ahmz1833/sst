@@ -18,9 +18,16 @@ from captioner.audio import (
     create_audio_capture,
     list_all_audio_sources,
 )
+from captioner.browser_overlay import (
+    BrowserOverlayServer,
+    DEFAULT_BROWSER_HOST,
+    ENGLISH_OVERLAY_STYLES,
+)
 from captioner.config import (
     CaptionerConfig,
     ConfigError,
+    DEFAULT_BROWSER_EN_LINES,
+    DEFAULT_BROWSER_EN_STYLE,
     DEFAULT_BROWSER_PORT,
     DEFAULT_HOLD_SECONDS,
     DEFAULT_LINE_WIDTH,
@@ -40,8 +47,14 @@ from captioner.config import (
 )
 from captioner.deepgram_client import DeepgramConnector
 from captioner.obs_client import OBSTransport
+from captioner.proxy import (
+    extract_proxy_secrets,
+    normalize_proxy_url,
+    parse_proxy_apis,
+    resolve_api_proxies,
+)
 from captioner.runner import LiveSessionController, SessionSnapshot, run_preflight
-from captioner.translator import TextTranslator
+from captioner.translator import TextTranslator, shape_persian_for_obs_ft2
 
 
 logger = logging.getLogger(__name__)
@@ -80,6 +93,51 @@ def pick_font_family(available_families: set[str], candidates: tuple[str, ...], 
         if matched is not None:
             return matched
     return fallback
+
+
+def wrap_logical_text_to_width(
+    text: str,
+    *,
+    max_width_px: int,
+    measure_fn: Callable[[str], int],
+) -> str:
+    """Wrap logical text lines to fit `max_width_px` before visual Bidi reordering."""
+    if not text or max_width_px <= 0:
+        return text
+    out_lines: list[str] = []
+    for raw_line in text.split("\n"):
+        words = raw_line.split()
+        if not words:
+            out_lines.append("")
+            continue
+        current = words[0]
+        for word in words[1:]:
+            candidate = f"{current} {word}"
+            if measure_fn(candidate) <= max_width_px:
+                current = candidate
+            else:
+                out_lines.append(current)
+                current = word
+        out_lines.append(current)
+    return "\n".join(out_lines)
+
+
+def format_persian_for_tk(
+    text: str,
+    *,
+    needs_shaping: bool = True,
+    max_width_px: int | None = None,
+    measure_fn: Callable[[str], int] | None = None,
+) -> str:
+    """Wrap logical Persian text and (on X11 Tk < 9) shape + Bidi-reorder each line for display."""
+    if not text:
+        return ""
+    wrapped = text
+    if max_width_px is not None and max_width_px > 0 and measure_fn is not None:
+        wrapped = wrap_logical_text_to_width(text, max_width_px=max_width_px, measure_fn=measure_fn)
+    if not needs_shaping:
+        return wrapped
+    return shape_persian_for_obs_ft2(wrapped)
 
 
 _PERSIAN_FONT_CANDIDATES: tuple[str, ...] = (
@@ -142,6 +200,14 @@ def build_config_from_fields(
     translate_line_width_raw: str,
     translate_flow: str = DEFAULT_TRANSLATE_FLOW,
     browser_port: int | None = DEFAULT_BROWSER_PORT,
+    browser_en_style: str = DEFAULT_BROWSER_EN_STYLE,
+    browser_en_lines_raw: str = str(DEFAULT_BROWSER_EN_LINES),
+    proxy_raw: str = "",
+    proxy_deepgram: bool = True,
+    proxy_openrouter: bool = True,
+    proxy_custom: bool = False,
+    deepgram_proxy_raw: str = "",
+    openrouter_proxy_raw: str = "",
 ) -> CaptionerConfig:
     """Validate GUI input fields and build a CaptionerConfig."""
     device = parse_device_choice(device_choice)
@@ -193,6 +259,31 @@ def build_config_from_fields(
     if flow not in ("stream", "sentence"):
         raise ConfigError(f"Invalid translate flow '{flow}'.")
 
+    en_style = browser_en_style.strip() or DEFAULT_BROWSER_EN_STYLE
+    if en_style not in ENGLISH_OVERLAY_STYLES:
+        raise ConfigError(f"Invalid English HTML style '{en_style}'.")
+    try:
+        en_lines = int(browser_en_lines_raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"English HTML Lines must be an integer (got '{browser_en_lines_raw}').") from exc
+    if not (1 <= en_lines <= 6):
+        raise ConfigError("English HTML Lines must be between 1 and 6.")
+
+    proxy = normalize_proxy_url(proxy_raw)
+    proxy_apis = tuple(
+        api
+        for api, enabled in (("deepgram", proxy_deepgram), ("openrouter", proxy_openrouter))
+        if enabled
+    )
+    deepgram_proxy = normalize_proxy_url(deepgram_proxy_raw) if (proxy_custom and proxy_deepgram) else None
+    openrouter_proxy = normalize_proxy_url(openrouter_proxy_raw) if (proxy_custom and proxy_openrouter) else None
+    resolve_api_proxies(
+        proxy=proxy,
+        proxy_apis=proxy_apis,
+        deepgram_proxy=deepgram_proxy,
+        openrouter_proxy=openrouter_proxy,
+    )
+
     return CaptionerConfig(
         device=device,
         obs_host=host,
@@ -210,6 +301,12 @@ def build_config_from_fields(
         translate_line_width=fa_width,
         translate_flow=flow,
         browser_port=browser_port,
+        browser_en_style=en_style,
+        browser_en_lines=en_lines,
+        proxy=proxy,
+        proxy_apis=proxy_apis,
+        deepgram_proxy=deepgram_proxy,
+        openrouter_proxy=openrouter_proxy,
     )
 
 
@@ -263,12 +360,36 @@ class CaptionerApp:
         self._controller: LiveSessionController | None = None
         self._starting_live = False
         self._closing = False
+        self._fa_raw_text: str = ""
+        self._fa_raw_fg: str = _MUTED
         self._redactor = configure_logging(verbose=verbose)
         self._gui_log_handler = GuiLogHandler(self._log_queue, self._redactor)
         logging.getLogger().addHandler(self._gui_log_handler)
 
         cfg = initial_config
         self._browser_port: int | None = cfg.browser_port if cfg is not None else DEFAULT_BROWSER_PORT
+        self._gui_browser_overlay: BrowserOverlayServer | None = None
+        if self._browser_port is not None:
+            overlay = BrowserOverlayServer(host=DEFAULT_BROWSER_HOST, port=self._browser_port)
+            try:
+                overlay.start()
+                overlay.publish(
+                    "",
+                    "",
+                    translate_enabled=bool(cfg.translate) if cfg is not None else False,
+                    english_style=cfg.browser_en_style if cfg is not None else os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE),
+                    english_max_lines=cfg.browser_en_lines if cfg is not None else DEFAULT_BROWSER_EN_LINES,
+                )
+                self._gui_browser_overlay = overlay
+                self._browser_port = overlay.port
+            except OSError as exc:
+                logger.warning(
+                    "Unable to pre-bind OBS Browser Source server on %s:%s (%s).",
+                    DEFAULT_BROWSER_HOST,
+                    self._browser_port,
+                    exc,
+                )
+
         self.var_device = tk.StringVar(value="")
         self.var_keyterms = tk.StringVar(value=initial_keyterms_file)
         self.var_obs_host = tk.StringVar(value=cfg.obs_host if cfg else os.environ.get("OBS_WEBSOCKET_HOST", DEFAULT_OBS_HOST))
@@ -277,6 +398,12 @@ class CaptionerApp:
         self.var_line_width = tk.StringVar(value=str(cfg.line_width if cfg else DEFAULT_LINE_WIDTH))
         self.var_hold = tk.StringVar(value=str(cfg.hold_seconds if cfg else DEFAULT_HOLD_SECONDS))
         self.var_final_only = tk.BooleanVar(value=cfg.final_only if cfg else False)
+        self.var_en_style = tk.StringVar(
+            value=cfg.browser_en_style if cfg else os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE)
+        )
+        self.var_en_lines = tk.StringVar(
+            value=str(cfg.browser_en_lines if cfg else os.environ.get("BROWSER_EN_LINES", DEFAULT_BROWSER_EN_LINES))
+        )
 
         self.var_translate = tk.BooleanVar(value=cfg.translate if cfg else False)
         self.var_translate_model = tk.StringVar(
@@ -289,6 +416,25 @@ class CaptionerApp:
         self.var_translate_width = tk.StringVar(value=str(cfg.translate_line_width if cfg else DEFAULT_TRANSLATE_LINE_WIDTH))
         self.var_translate_flow = tk.StringVar(value=cfg.translate_flow if cfg else DEFAULT_TRANSLATE_FLOW)
 
+        init_proxy = cfg.proxy if cfg is not None else os.environ.get("PROXY_URL", "").strip() or None
+        if cfg is not None:
+            init_proxy_apis = cfg.proxy_apis
+        else:
+            raw_env_apis = os.environ.get("PROXY_APIS", "").strip()
+            try:
+                init_proxy_apis = parse_proxy_apis(raw_env_apis or None)
+            except ConfigError:
+                init_proxy_apis = ("deepgram", "openrouter")
+        init_dg_proxy = cfg.deepgram_proxy if cfg is not None else os.environ.get("DEEPGRAM_PROXY", "").strip() or None
+        init_or_proxy = cfg.openrouter_proxy if cfg is not None else os.environ.get("OPENROUTER_PROXY", "").strip() or None
+
+        self.var_proxy = tk.StringVar(value=init_proxy or "")
+        self.var_proxy_deepgram = tk.BooleanVar(value=("deepgram" in init_proxy_apis) or bool(init_dg_proxy))
+        self.var_proxy_openrouter = tk.BooleanVar(value=("openrouter" in init_proxy_apis) or bool(init_or_proxy))
+        self.var_proxy_custom = tk.BooleanVar(value=bool(init_dg_proxy or init_or_proxy))
+        self.var_deepgram_proxy = tk.StringVar(value=init_dg_proxy or "")
+        self.var_openrouter_proxy = tk.StringVar(value=init_or_proxy or "")
+
         self._configure_window_and_styles()
         self._build_layout()
         self.refresh_devices(initial_device=cfg.device if cfg else None)
@@ -300,8 +446,8 @@ class CaptionerApp:
 
     def _configure_window_and_styles(self) -> None:
         self.root.title("Webinar Live Captioner — Control Room")
-        self.root.geometry("1080x760")
-        self.root.minsize(920, 660)
+        self.root.geometry("1120x840")
+        self.root.minsize(880, 520)
         self.root.configure(bg=_BG)
 
         try:
@@ -310,6 +456,12 @@ class CaptionerApp:
             families = set()
         self._ui_font = pick_font_family(families, _UI_FONT_CANDIDATES, fallback="TkDefaultFont")
         self._fa_font = pick_font_family(families, _PERSIAN_FONT_CANDIDATES, fallback=self._ui_font)
+        self._fa_tk_font = tkfont.Font(root=self.root, family=self._fa_font, size=15)
+        try:
+            windowing = str(self.root.tk.call("tk", "windowingsystem")).lower()
+        except Exception:
+            windowing = ""
+        self._needs_fa_shaping = (windowing == "x11") and (float(tk.TkVersion) < 9.0)
 
         style = ttk.Style(self.root)
         try:
@@ -363,14 +515,14 @@ class CaptionerApp:
             background=_FIELD,
             foreground=_TEXT,
             bordercolor=_BORDER,
-            padding=(10, 6),
+            padding=(7, 5),
             font=("TkDefaultFont", 9, "bold"),
         )
         style.map("Secondary.TButton", background=[("active", "#2e3647"), ("disabled", "#181c24")])
 
     def _make_card(self, parent: tk.Widget, title: str) -> ttk.Frame:
         outer = tk.Frame(parent, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1, bd=0)
-        outer.pack(fill="x", pady=(0, 10))
+        outer.pack(fill="x", pady=(0, 8))
         header = tk.Label(
             outer,
             text=title,
@@ -379,9 +531,9 @@ class CaptionerApp:
             font=("TkDefaultFont", 10, "bold"),
             anchor="w",
         )
-        header.pack(fill="x", padx=12, pady=(10, 6))
+        header.pack(fill="x", padx=12, pady=(8, 4))
         body = ttk.Frame(outer, style="Card.TFrame")
-        body.pack(fill="x", padx=12, pady=(0, 10))
+        body.pack(fill="x", padx=12, pady=(0, 8))
         return body
 
     def _build_layout(self) -> None:
@@ -454,17 +606,81 @@ class CaptionerApp:
         # Two-column workspace
         panes = ttk.Frame(container)
         panes.pack(fill="both", expand=True)
-        panes.columnconfigure(0, weight=5, minsize=430)
-        panes.columnconfigure(1, weight=6, minsize=430)
+        panes.columnconfigure(0, weight=5, minsize=460)
+        panes.columnconfigure(1, weight=6, minsize=360)
         panes.rowconfigure(0, weight=1)
 
         left_col = ttk.Frame(panes)
         left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        left_col.columnconfigure(0, weight=1)
+        left_col.rowconfigure(0, weight=1)
+        left_col.rowconfigure(1, weight=0)
+
+        left_scroll_host = ttk.Frame(left_col)
+        left_scroll_host.grid(row=0, column=0, sticky="nsew")
+        left_scroll_host.columnconfigure(0, weight=1)
+        left_scroll_host.rowconfigure(0, weight=1)
+
+        self._left_canvas = tk.Canvas(
+            left_scroll_host, bg=_BG, width=400, height=100, highlightthickness=0, bd=0
+        )
+        self._left_canvas.grid(row=0, column=0, sticky="nsew")
+        self._left_scrollbar = ttk.Scrollbar(
+            left_scroll_host, orient="vertical", command=self._left_canvas.yview
+        )
+        self._left_scrollbar.grid(row=0, column=1, sticky="ns", padx=(4, 0))
+        self._left_canvas.configure(yscrollcommand=self._left_scrollbar.set)
+
+        left_cards = ttk.Frame(self._left_canvas)
+        self._left_cards_window = self._left_canvas.create_window((0, 0), window=left_cards, anchor="nw")
+
+        def _sync_left_scroll(_event: tk.Event | None = None) -> None:
+            self._left_canvas.configure(scrollregion=self._left_canvas.bbox("all"))
+            req_h = left_cards.winfo_reqheight()
+            vis_h = self._left_canvas.winfo_height()
+            if vis_h > 1 and req_h > vis_h:
+                self._left_scrollbar.grid()
+            else:
+                self._left_scrollbar.grid_remove()
+                self._left_canvas.yview_moveto(0.0)
+
+        def _on_canvas_configure(event: tk.Event) -> None:
+            self._left_canvas.itemconfigure(self._left_cards_window, width=event.width)
+            _sync_left_scroll()
+
+        def _on_left_wheel(event: tk.Event) -> str:
+            if left_cards.winfo_reqheight() <= self._left_canvas.winfo_height():
+                return ""
+            if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+                self._left_canvas.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+                self._left_canvas.yview_scroll(1, "units")
+            return "break"
+
+        left_cards.bind("<Configure>", _sync_left_scroll)
+        self._left_canvas.bind("<Configure>", _on_canvas_configure)
+        self._left_canvas.bind(
+            "<Enter>",
+            lambda _e: (
+                self.root.bind_all("<MouseWheel>", _on_left_wheel),
+                self.root.bind_all("<Button-4>", _on_left_wheel),
+                self.root.bind_all("<Button-5>", _on_left_wheel),
+            ),
+        )
+        self._left_canvas.bind(
+            "<Leave>",
+            lambda _e: (
+                self.root.unbind_all("<MouseWheel>"),
+                self.root.unbind_all("<Button-4>"),
+                self.root.unbind_all("<Button-5>"),
+            ),
+        )
+
         right_col = ttk.Frame(panes)
         right_col.grid(row=0, column=1, sticky="nsew")
 
         # --- Left Card 1: Audio & Glossary ---
-        audio_card = self._make_card(left_col, "Audio Input & Keyterms")
+        audio_card = self._make_card(left_cards, "Audio Input & Keyterms")
         audio_card.columnconfigure(1, weight=1)
 
         ttk.Label(audio_card, text="Device").grid(row=0, column=0, sticky="w", pady=4, padx=(0, 8))
@@ -495,6 +711,7 @@ class CaptionerApp:
         meter_row.columnconfigure(0, weight=1)
         self.meter_canvas = tk.Canvas(
             meter_row,
+            width=100,
             height=18,
             bg=_MONITOR,
             highlightbackground=_BORDER,
@@ -514,7 +731,7 @@ class CaptionerApp:
         self.btn_check_meter.grid(row=3, column=1, sticky="ew", pady=(8, 2))
 
         # --- Left Card 2: OBS Studio ---
-        obs_card = self._make_card(left_col, "OBS WebSocket & English Captions")
+        obs_card = self._make_card(left_cards, "OBS WebSocket & English Captions")
         obs_card.columnconfigure(1, weight=1)
         obs_card.columnconfigure(3, weight=1)
 
@@ -538,10 +755,42 @@ class CaptionerApp:
             text="Finalized segments only (disable live interim text)",
             variable=self.var_final_only,
         )
-        self.chk_final_only.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.chk_final_only.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 2))
+
+        ttk.Label(obs_card, text="EN HTML").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 8))
+        self.combo_en_style = ttk.Combobox(
+            obs_card,
+            textvariable=self.var_en_style,
+            values=ENGLISH_OVERLAY_STYLES,
+            state="readonly",
+            width=12,
+        )
+        self.combo_en_style.grid(row=4, column=1, sticky="ew", pady=4, padx=(0, 10))
+        self.combo_en_style.bind("<<ComboboxSelected>>", self._on_en_browser_changed)
+        ttk.Label(obs_card, text="Lines").grid(row=4, column=2, sticky="w", pady=4, padx=(0, 8))
+        self.entry_en_lines = ttk.Entry(obs_card, textvariable=self.var_en_lines, width=6)
+        self.entry_en_lines.grid(row=4, column=3, sticky="ew", pady=4)
+        self.entry_en_lines.bind("<Return>", self._on_en_browser_changed)
+        self.entry_en_lines.bind("<FocusOut>", self._on_en_browser_changed)
+
+        browser_port = self._browser_port if self._browser_port is not None else DEFAULT_BROWSER_PORT
+        self._browser_dual_url = f"http://127.0.0.1:{browser_port}/"
+        self._browser_en_url = f"http://127.0.0.1:{browser_port}/en"
+        self._browser_fa_url = f"http://127.0.0.1:{browser_port}/fa"
+        ttk.Label(obs_card, text="EN URL").grid(row=5, column=0, sticky="w", pady=(4, 0), padx=(0, 8))
+        en_url_row = ttk.Frame(obs_card, style="Card.TFrame")
+        en_url_row.grid(row=5, column=1, columnspan=3, sticky="ew", pady=(4, 0))
+        en_url_row.columnconfigure(0, weight=1)
+        ttk.Label(en_url_row, text=f"127.0.0.1:{browser_port}/en", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(
+            en_url_row,
+            text="Copy EN",
+            style="Secondary.TButton",
+            command=lambda: self._copy_url(self._browser_en_url),
+        ).grid(row=0, column=1, padx=(6, 0))
 
         # --- Left Card 3: Persian Translation ---
-        tr_card = self._make_card(left_col, "Persian Translation (OpenRouter)")
+        tr_card = self._make_card(left_cards, "Persian Translation (OpenRouter)")
         tr_card.columnconfigure(1, weight=1)
         tr_card.columnconfigure(3, weight=1)
 
@@ -591,14 +840,11 @@ class CaptionerApp:
         )
         self.combo_flow.grid(row=0, column=2, sticky="e")
 
-        browser_port = self._browser_port if self._browser_port is not None else DEFAULT_BROWSER_PORT
-        self._browser_dual_url = f"http://127.0.0.1:{browser_port}/"
-        self._browser_fa_url = f"http://127.0.0.1:{browser_port}/fa"
-        ttk.Label(tr_card, text="Browser URL").grid(row=4, column=0, sticky="w", pady=(6, 2), padx=(0, 8))
+        ttk.Label(tr_card, text="Overlay").grid(row=4, column=0, sticky="w", pady=(6, 2), padx=(0, 8))
         url_row = ttk.Frame(tr_card, style="Card.TFrame")
         url_row.grid(row=4, column=1, columnspan=3, sticky="ew", pady=(6, 2))
         url_row.columnconfigure(0, weight=1)
-        ttk.Label(url_row, text=self._browser_fa_url, style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(url_row, text=f"127.0.0.1:{browser_port}/fa", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Button(
             url_row,
             text="Copy FA",
@@ -612,9 +858,60 @@ class CaptionerApp:
             command=lambda: self._copy_url(self._browser_dual_url),
         ).grid(row=0, column=2)
 
-        # --- Left Action Bar ---
+        # --- Left Card 4: Network Proxy ---
+        proxy_card = self._make_card(left_cards, "Network Proxy (HTTP / SOCKS5)")
+        proxy_card.columnconfigure(1, weight=1)
+
+        ttk.Label(proxy_card, text="Proxy URL").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 8))
+        proxy_url_row = ttk.Frame(proxy_card, style="Card.TFrame")
+        proxy_url_row.grid(row=0, column=1, sticky="ew", pady=3)
+        proxy_url_row.columnconfigure(0, weight=1)
+        self.entry_proxy = ttk.Entry(proxy_url_row, textvariable=self.var_proxy)
+        self.entry_proxy.grid(row=0, column=0, sticky="ew")
+        ttk.Label(proxy_url_row, text="http/socks5", style="Muted.TLabel").grid(
+            row=0, column=1, padx=(8, 0), sticky="e"
+        )
+
+        ttk.Label(proxy_card, text="Use For").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 8))
+        proxy_api_row = ttk.Frame(proxy_card, style="Card.TFrame")
+        proxy_api_row.grid(row=1, column=1, sticky="ew", pady=3)
+        self.chk_proxy_deepgram = ttk.Checkbutton(
+            proxy_api_row,
+            text="Deepgram",
+            variable=self.var_proxy_deepgram,
+            command=self._update_controls_state,
+        )
+        self.chk_proxy_deepgram.pack(side="left", padx=(0, 12))
+        self.chk_proxy_openrouter = ttk.Checkbutton(
+            proxy_api_row,
+            text="OpenRouter",
+            variable=self.var_proxy_openrouter,
+            command=self._update_controls_state,
+        )
+        self.chk_proxy_openrouter.pack(side="left", padx=(0, 12))
+        self.chk_proxy_custom = ttk.Checkbutton(
+            proxy_api_row,
+            text="Per-API",
+            variable=self.var_proxy_custom,
+            command=self._update_controls_state,
+        )
+        self.chk_proxy_custom.pack(side="right")
+
+        self._proxy_overrides_frame = ttk.Frame(proxy_card, style="Card.TFrame")
+        self._proxy_overrides_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+        self._proxy_overrides_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(self._proxy_overrides_frame, text="DG Proxy").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 8))
+        self.entry_dg_proxy = ttk.Entry(self._proxy_overrides_frame, textvariable=self.var_deepgram_proxy)
+        self.entry_dg_proxy.grid(row=0, column=1, sticky="ew", pady=3)
+
+        ttk.Label(self._proxy_overrides_frame, text="OR Proxy").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 8))
+        self.entry_or_proxy = ttk.Entry(self._proxy_overrides_frame, textvariable=self.var_openrouter_proxy)
+        self.entry_or_proxy.grid(row=1, column=1, sticky="ew", pady=3)
+
+        # --- Left Action Bar (pinned below scrollable cards) ---
         actions = ttk.Frame(left_col)
-        actions.pack(fill="x", pady=(4, 0))
+        actions.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         actions.columnconfigure(0, weight=2)
         actions.columnconfigure(1, weight=1)
         actions.columnconfigure(2, weight=1)
@@ -693,17 +990,22 @@ class CaptionerApp:
             justify="left",
             anchor="nw",
             padx=12,
-            pady=10,
-            height=3,
-            wraplength=500,
+            pady=6,
+            height=2,
+            wraplength=320,
         )
-        self.lbl_preview_en.pack(fill="x", padx=10, pady=(0, 10))
+        self.lbl_preview_en.pack(fill="x", padx=10, pady=(0, 8))
+        self.lbl_preview_en.bind(
+            "<Configure>",
+            lambda e: self.lbl_preview_en.configure(wraplength=max(200, e.width - 24)),
+        )
 
         fa_preview_frame = tk.Frame(right_col, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1)
         fa_preview_frame.pack(fill="x", pady=(0, 10))
+        fa_badge = shape_persian_for_obs_ft2("فارسی") if self._needs_fa_shaping else "فارسی"
         tk.Label(
             fa_preview_frame,
-            text="OBS Preview — Persian (فارسی)",
+            text=f"OBS Preview — Persian ({fa_badge})",
             bg=_CARD,
             fg=_MUTED,
             font=(self._ui_font, 9, "bold"),
@@ -714,15 +1016,16 @@ class CaptionerApp:
             text="(translation off)",
             bg=_MONITOR,
             fg=_MUTED,
-            font=(self._fa_font, 15),
+            font=self._fa_tk_font,
             justify="right",
             anchor="ne",
             padx=12,
-            pady=10,
+            pady=6,
             height=3,
-            wraplength=500,
+            wraplength=0 if self._needs_fa_shaping else 320,
         )
-        self.lbl_preview_fa.pack(fill="x", padx=10, pady=(0, 10))
+        self.lbl_preview_fa.pack(fill="x", padx=10, pady=(0, 8))
+        self.lbl_preview_fa.bind("<Configure>", self._on_fa_preview_configure)
 
         log_frame = tk.Frame(right_col, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1)
         log_frame.pack(fill="both", expand=True)
@@ -748,6 +1051,8 @@ class CaptionerApp:
             insertbackground=_TEXT,
             relief="flat",
             bd=0,
+            width=36,
+            height=6,
             padx=8,
             pady=8,
             wrap="word",
@@ -851,15 +1156,32 @@ class CaptionerApp:
         self.entry_fa_width.configure(state=tr_state)
         self.entry_fa_source.configure(state=tr_state)
         self.chk_translate.configure(state="disabled" if live else "normal")
+
+        proxy_state = "disabled" if live else "normal"
+        self.entry_proxy.configure(state=proxy_state)
+        self.chk_proxy_deepgram.configure(state=proxy_state)
+        self.chk_proxy_openrouter.configure(state=proxy_state)
+        self.chk_proxy_custom.configure(state=proxy_state)
+        if self.var_proxy_custom.get():
+            self._proxy_overrides_frame.grid()
+        else:
+            self._proxy_overrides_frame.grid_remove()
+        self.entry_dg_proxy.configure(
+            state="normal" if (not live and self.var_proxy_deepgram.get()) else "disabled"
+        )
+        self.entry_or_proxy.configure(
+            state="normal" if (not live and self.var_proxy_openrouter.get()) else "disabled"
+        )
+
         self._refresh_credentials_badge()
 
         if not tr_enabled and not live:
-            self.lbl_preview_fa.configure(text="(translation off)", fg=_MUTED)
+            self._set_fa_preview("(translation off)", fg=_MUTED)
         elif tr_enabled and not live:
-            self.lbl_preview_fa.configure(text="(waiting for speech...)", fg=_MUTED)
+            self._set_fa_preview("(waiting for speech...)", fg=_MUTED)
 
     def _build_current_config(self) -> CaptionerConfig:
-        return build_config_from_fields(
+        config = build_config_from_fields(
             device_choice=self.var_device.get(),
             obs_host=self.var_obs_host.get(),
             obs_port_raw=self.var_obs_port.get(),
@@ -875,7 +1197,18 @@ class CaptionerApp:
             translate_line_width_raw=self.var_translate_width.get(),
             translate_flow=self.var_translate_flow.get(),
             browser_port=self._browser_port,
+            browser_en_style=self.var_en_style.get(),
+            browser_en_lines_raw=self.var_en_lines.get(),
+            proxy_raw=self.var_proxy.get(),
+            proxy_deepgram=self.var_proxy_deepgram.get(),
+            proxy_openrouter=self.var_proxy_openrouter.get(),
+            proxy_custom=self.var_proxy_custom.get(),
+            deepgram_proxy_raw=self.var_deepgram_proxy.get(),
+            openrouter_proxy_raw=self.var_openrouter_proxy.get(),
         )
+        for secret in extract_proxy_secrets((config.proxy, config.deepgram_proxy, config.openrouter_proxy)):
+            self._redactor.add_secret(secret)
+        return config
 
     def toggle_check_meter(self) -> None:
         if self._meter_active:
@@ -1011,6 +1344,7 @@ class CaptionerApp:
             deepgram_connector_factory=self._deepgram_connector_factory,
             translator_factory=self._translator_factory,
             on_fatal_error=lambda exc: self._ui_queue.put(("live_fatal", str(exc))),
+            browser_overlay=self._gui_browser_overlay,
         )
         self._controller = controller
 
@@ -1037,10 +1371,47 @@ class CaptionerApp:
 
         threading.Thread(target=worker, name="gui-stop-live", daemon=True).start()
 
+    def _on_en_browser_changed(self, _event: tk.Event | None = None) -> None:
+        style = self.var_en_style.get().strip() or DEFAULT_BROWSER_EN_STYLE
+        try:
+            lines = max(1, min(6, int(self.var_en_lines.get().strip())))
+        except ValueError:
+            lines = DEFAULT_BROWSER_EN_LINES
+        if self._controller is not None and self._controller.is_running:
+            self._controller.set_browser_en_options(style=style, lines=lines)
+        elif self._gui_browser_overlay is not None:
+            self._gui_browser_overlay.publish(
+                "",
+                "",
+                translate_enabled=self.var_translate.get(),
+                english_style=style,
+                english_max_lines=lines,
+            )
+
     def clear_captions(self) -> None:
         controller = self._controller
         if controller is not None and controller.is_running:
             controller.clear_captions()
+
+    def _set_fa_preview(self, raw_text: str, *, fg: str, width_px: int | None = None) -> None:
+        self._fa_raw_text = raw_text
+        self._fa_raw_fg = fg
+        avail = width_px if width_px is not None else max(0, self.lbl_preview_fa.winfo_width() - 24)
+        rendered = format_persian_for_tk(
+            raw_text,
+            needs_shaping=self._needs_fa_shaping,
+            max_width_px=avail if avail > 40 else None,
+            measure_fn=self._fa_tk_font.measure,
+        )
+        self.lbl_preview_fa.configure(text=rendered, fg=fg)
+
+    def _on_fa_preview_configure(self, event: tk.Event) -> None:
+        avail = max(200, event.width - 24)
+        if not self._needs_fa_shaping:
+            self.lbl_preview_fa.configure(wraplength=avail)
+            return
+        if self._fa_raw_text:
+            self._set_fa_preview(self._fa_raw_text, fg=self._fa_raw_fg, width_px=avail)
 
     def _apply_snapshot(self, snap: SessionSnapshot) -> None:
         if snap.running:
@@ -1072,10 +1443,8 @@ class CaptionerApp:
             fg=_TEXT if snap.english_text else _MUTED,
         )
         if snap.translate_mode != "off":
-            self.lbl_preview_fa.configure(
-                text=snap.persian_text or "(در حال گوش دادن...)" if snap.running else "(waiting for speech...)",
-                fg=_TEXT if snap.persian_text else _MUTED,
-            )
+            fa_raw = snap.persian_text or "(در حال گوش دادن...)" if snap.running else "(waiting for speech...)"
+            self._set_fa_preview(fa_raw, fg=_TEXT if snap.persian_text else _MUTED)
 
     def _poll_ui(self) -> None:
         if self._closing:
@@ -1167,6 +1536,12 @@ class CaptionerApp:
             except Exception:
                 pass
             self._controller = None
+        if self._gui_browser_overlay is not None:
+            try:
+                self._gui_browser_overlay.stop()
+            except Exception:
+                pass
+            self._gui_browser_overlay = None
         logging.getLogger().removeHandler(self._gui_log_handler)
         self.root.destroy()
 

@@ -22,6 +22,8 @@ DEFAULT_TRANSLATE_FLOW = "stream"
 DEFAULT_OBS_FA_SHAPE = "auto"
 DEFAULT_BROWSER_HOST = "127.0.0.1"
 DEFAULT_BROWSER_PORT = 8765
+DEFAULT_BROWSER_EN_STYLE = "combined"
+DEFAULT_BROWSER_EN_LINES = 2
 DEFAULT_LINE_WIDTH = 42
 DEFAULT_MAX_LINES = 2
 DEFAULT_HOLD_SECONDS = 3.0
@@ -32,6 +34,7 @@ DEFAULT_MAX_BACKLOG_MS = 500
 DEFAULT_ENDPOINTING_MS = 300
 DEFAULT_MODEL = "nova-3"
 DEFAULT_LANGUAGE = "en"
+DEFAULT_PROXY_APIS: tuple[str, ...] = ("deepgram", "openrouter")
 
 
 class ConfigError(Exception):
@@ -69,6 +72,12 @@ class CaptionerConfig:
     translate_flow: str = DEFAULT_TRANSLATE_FLOW
     obs_fa_shape: str = DEFAULT_OBS_FA_SHAPE
     browser_port: int | None = DEFAULT_BROWSER_PORT
+    browser_en_style: str = DEFAULT_BROWSER_EN_STYLE
+    browser_en_lines: int = DEFAULT_BROWSER_EN_LINES
+    proxy: str | None = None
+    proxy_apis: tuple[str, ...] = DEFAULT_PROXY_APIS
+    deepgram_proxy: str | None = None
+    openrouter_proxy: str | None = None
 
 
 _AUTH_HEADER_RE = re.compile(
@@ -77,6 +86,7 @@ _AUTH_HEADER_RE = re.compile(
 _PASSWORD_KV_RE = re.compile(
     r"(?i)(password\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s,\]}]+)"
 )
+_URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s]+)(@)")
 
 
 def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
@@ -89,6 +99,7 @@ def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
             result = result.replace(secret, "[REDACTED]")
     result = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", result)
     result = _PASSWORD_KV_RE.sub(r"\1'[REDACTED]'", result)
+    result = _URL_CREDS_RE.sub(r"\1[REDACTED]\3", result)
     return result
 
 
@@ -118,11 +129,20 @@ class SecretRedactingFilter(logging.Filter):
 
 def env_secrets() -> list[str]:
     """Collect non-empty credential values from the environment for redaction."""
+    from captioner.proxy import extract_proxy_secrets
+
     values: list[str] = []
     for var in ("DEEPGRAM_API_KEY", "OBS_WEBSOCKET_PASSWORD", "OPENROUTER_API_KEY"):
         val = os.environ.get(var, "").strip()
         if val:
             values.append(val)
+    proxy_urls = [
+        os.environ.get(var, "")
+        for var in ("PROXY_URL", "DEEPGRAM_PROXY", "OPENROUTER_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+    ]
+    for secret in extract_proxy_secrets(proxy_urls):
+        if secret not in values:
+            values.append(secret)
     return values
 
 

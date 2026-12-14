@@ -13,10 +13,13 @@ from captioner.audio import (
     list_all_audio_sources,
     run_level_meter,
 )
+from captioner.browser_overlay import ENGLISH_OVERLAY_STYLES
 from captioner.config import (
     CaptionerConfig,
     ConfigError,
     DEFAULT_BLOCK_MS,
+    DEFAULT_BROWSER_EN_LINES,
+    DEFAULT_BROWSER_EN_STYLE,
     DEFAULT_BROWSER_PORT,
     DEFAULT_COALESCE_MS,
     DEFAULT_ENDPOINTING_MS,
@@ -39,6 +42,7 @@ from captioner.config import (
 )
 from captioner.obs_client import OBSConnectionError, OBSSourceError, OBSTransport
 from captioner.deepgram_client import DeepgramConnector
+from captioner.proxy import normalize_proxy_url, parse_proxy_apis, resolve_api_proxies
 from captioner.runner import run_live, run_preflight
 from captioner.translator import TextTranslator
 
@@ -110,6 +114,22 @@ def _add_translation_args(parser: argparse.ArgumentParser, *, include_layout: bo
         action="store_true",
         help="Disable the local OBS Browser Source HTTP/SSE overlay server.",
     )
+    parser.add_argument(
+        "--browser-en-style",
+        choices=ENGLISH_OVERLAY_STYLES,
+        default=os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE),
+        help=(
+            "English HTML Browser Source display style: 'combined' (rolling lines + soft word fade + muted interims), "
+            "'broadcast' (rolling lines + muted interims), 'word-reveal' (word animation + active highlight), "
+            "or 'utterance' (phrase-by-phrase card) (default: combined)."
+        ),
+    )
+    parser.add_argument(
+        "--browser-en-lines",
+        type=int,
+        default=_env_int("BROWSER_EN_LINES", DEFAULT_BROWSER_EN_LINES),
+        help=f"Maximum visible lines in English HTML Browser Source (default: {DEFAULT_BROWSER_EN_LINES}).",
+    )
     if include_layout:
         parser.add_argument(
             "--translate-line-width",
@@ -147,6 +167,35 @@ def _add_translation_args(parser: argparse.ArgumentParser, *, include_layout: bo
                 "'auto' enables on text_ft2_source* inputs (default: auto)."
             ),
         )
+
+
+def _add_proxy_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--proxy",
+        default=os.environ.get("PROXY_URL", "").strip() or None,
+        help=(
+            "HTTP, HTTPS, or SOCKS5 proxy URL for selected APIs "
+            "(e.g. 'http://127.0.0.1:7890' or 'socks5://127.0.0.1:1080', or 'none' for direct)."
+        ),
+    )
+    parser.add_argument(
+        "--proxy-apis",
+        default=os.environ.get("PROXY_APIS", "").strip() or None,
+        help=(
+            "Comma-separated APIs to route through --proxy: 'deepgram', 'openrouter', "
+            "'all', or 'none' (default: deepgram,openrouter)."
+        ),
+    )
+    parser.add_argument(
+        "--deepgram-proxy",
+        default=os.environ.get("DEEPGRAM_PROXY", "").strip() or None,
+        help="Dedicated HTTP/HTTPS/SOCKS5 proxy URL for Deepgram API (overrides --proxy).",
+    )
+    parser.add_argument(
+        "--openrouter-proxy",
+        default=os.environ.get("OPENROUTER_PROXY", "").strip() or None,
+        help="Dedicated HTTP/HTTPS/SOCKS5 proxy URL for OpenRouter API (overrides --proxy).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -197,6 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_obs_args(check_parser)
     _add_translation_args(check_parser, include_layout=False)
+    _add_proxy_args(check_parser)
 
     # `run`
     run_parser = subparsers.add_parser(
@@ -262,6 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_obs_args(run_parser)
     _add_translation_args(run_parser, include_layout=True)
+    _add_proxy_args(run_parser)
 
     # `gui`
     gui_parser = subparsers.add_parser(
@@ -297,6 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_obs_args(gui_parser)
     _add_translation_args(gui_parser, include_layout=True)
+    _add_proxy_args(gui_parser)
 
     return parser
 
@@ -331,6 +383,8 @@ def _validate_positive_args(args: argparse.Namespace) -> None:
         raise ConfigError("--translate-max-lines must be >= 1.")
     if hasattr(args, "browser_port") and not (0 <= args.browser_port <= 65535):
         raise ConfigError("--browser-port must be between 0 and 65535.")
+    if hasattr(args, "browser_en_lines") and args.browser_en_lines < 1:
+        raise ConfigError("--browser-en-lines must be >= 1.")
     if hasattr(args, "translate_hold_seconds") and args.translate_hold_seconds is not None and args.translate_hold_seconds <= 0:
         raise ConfigError("--translate-hold-seconds must be > 0.")
     if hasattr(args, "hold_seconds") and args.hold_seconds <= 0:
@@ -343,6 +397,20 @@ def _validate_positive_args(args: argparse.Namespace) -> None:
         raise ConfigError("--coalesce-ms must be >= 0.")
 
 
+def _extract_proxy_config(args: argparse.Namespace) -> tuple[str | None, tuple[str, ...], str | None, str | None]:
+    proxy = normalize_proxy_url(getattr(args, "proxy", None))
+    proxy_apis = parse_proxy_apis(getattr(args, "proxy_apis", None))
+    deepgram_proxy = normalize_proxy_url(getattr(args, "deepgram_proxy", None))
+    openrouter_proxy = normalize_proxy_url(getattr(args, "openrouter_proxy", None))
+    resolve_api_proxies(
+        proxy=proxy,
+        proxy_apis=proxy_apis,
+        deepgram_proxy=deepgram_proxy,
+        openrouter_proxy=openrouter_proxy,
+    )
+    return (proxy, proxy_apis, deepgram_proxy, openrouter_proxy)
+
+
 def _cmd_check(
     args: argparse.Namespace,
     *,
@@ -352,6 +420,7 @@ def _cmd_check(
 ) -> int:
     out = stdout or sys.stdout
     _validate_positive_args(args)
+    proxy, proxy_apis, deepgram_proxy, openrouter_proxy = _extract_proxy_config(args)
     browser_port = None if getattr(args, "no_browser_server", False) else args.browser_port
     config = CaptionerConfig(
         device=args.device,
@@ -364,6 +433,12 @@ def _cmd_check(
         translate_obs_source=args.translate_obs_source,
         translate_mode=args.translate_mode,
         browser_port=browser_port,
+        browser_en_style=args.browser_en_style,
+        browser_en_lines=args.browser_en_lines,
+        proxy=proxy,
+        proxy_apis=proxy_apis,
+        deepgram_proxy=deepgram_proxy,
+        openrouter_proxy=openrouter_proxy,
     )
     preflight = run_preflight(
         config,
@@ -382,6 +457,11 @@ def _cmd_check(
             f"source '{preflight.obs_source_info.name}' "
             f"(type={preflight.obs_source_info.input_kind}, read_from_file=False)\n"
         )
+        if browser_port is not None:
+            out.write(
+                f"OK: English Browser Source overlay http://127.0.0.1:{browser_port}/en "
+                f"(style={config.browser_en_style}, lines={config.browser_en_lines})\n"
+            )
         if config.translate:
             if preflight.effective_translate_mode == "browser" and browser_port is not None:
                 fa_target = f"http://127.0.0.1:{browser_port}/fa (and / for dual)"
@@ -393,6 +473,10 @@ def _cmd_check(
                 f"OK: Persian translation configured (model={config.translate_model}, "
                 f"mode={preflight.effective_translate_mode}, target='{fa_target}')\n"
             )
+        if preflight.deepgram_proxy is not None or preflight.openrouter_proxy is not None:
+            dg_route = preflight.deepgram_proxy.redacted_url if preflight.deepgram_proxy else "direct"
+            or_route = preflight.openrouter_proxy.redacted_url if preflight.openrouter_proxy else "direct"
+            out.write(f"OK: API proxy routing (Deepgram={dg_route}, OpenRouter={or_route})\n")
         out.flush()
     finally:
         preflight.obs_transport.close()
@@ -418,6 +502,7 @@ def _cmd_run(
     translator_factory: Callable[[str, CaptionerConfig], TextTranslator] | None = None,
 ) -> int:
     _validate_positive_args(args)
+    proxy, proxy_apis, deepgram_proxy, openrouter_proxy = _extract_proxy_config(args)
     keyterms = load_keyterms(args.keyterms_file) if args.keyterms_file else ()
     browser_port = None if getattr(args, "no_browser_server", False) else args.browser_port
     config = CaptionerConfig(
@@ -444,6 +529,12 @@ def _cmd_run(
         translate_flow=args.translate_flow,
         obs_fa_shape=args.obs_fa_shape,
         browser_port=browser_port,
+        browser_en_style=args.browser_en_style,
+        browser_en_lines=args.browser_en_lines,
+        proxy=proxy,
+        proxy_apis=proxy_apis,
+        deepgram_proxy=deepgram_proxy,
+        openrouter_proxy=openrouter_proxy,
     )
     return run_live(
         config,
@@ -501,6 +592,7 @@ def main(
             from captioner.gui import launch_gui
 
             _validate_positive_args(args)
+            proxy, proxy_apis, deepgram_proxy, openrouter_proxy = _extract_proxy_config(args)
             browser_port = None if getattr(args, "no_browser_server", False) else args.browser_port
             initial_config = CaptionerConfig(
                 device=args.device,
@@ -521,6 +613,12 @@ def main(
                 translate_flow=args.translate_flow,
                 obs_fa_shape=args.obs_fa_shape,
                 browser_port=browser_port,
+                browser_en_style=args.browser_en_style,
+                browser_en_lines=args.browser_en_lines,
+                proxy=proxy,
+                proxy_apis=proxy_apis,
+                deepgram_proxy=deepgram_proxy,
+                openrouter_proxy=openrouter_proxy,
             )
             return launch_gui(
                 initial_config=initial_config,

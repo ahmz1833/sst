@@ -19,9 +19,15 @@ from captioner.audio import (
     select_supported_sample_rate,
 )
 from captioner.pulse_audio import PulseAudioCapture
-from captioner.browser_overlay import BrowserOverlayServer, DEFAULT_BROWSER_HOST
+from captioner.browser_overlay import (
+    BrowserOverlayServer,
+    DEFAULT_BROWSER_HOST,
+    DEFAULT_ENGLISH_MAX_LINES,
+    DEFAULT_ENGLISH_STYLE,
+)
 from captioner.config import (
     CaptionerConfig,
+    ConfigError,
     require_deepgram_api_key,
     require_obs_password,
     require_openrouter_api_key,
@@ -34,6 +40,7 @@ from captioner.deepgram_client import (
     build_listen_options,
 )
 from captioner.obs_client import OBSSourceError, OBSSourceInfo, OBSTransport, OBSWebSocketTransport, OBSWriter
+from captioner.proxy import ParsedProxy, resolve_api_proxies
 from captioner.state import CaptionState, StateUpdate, TranscriptEvent, UtteranceEndEvent
 from captioner.translator import (
     OpenRouterTranslator,
@@ -60,6 +67,8 @@ class PreflightResult:
     obs_translation_source_info: OBSSourceInfo | None = None
     effective_translate_mode: str = "off"
     openrouter_api_key: str | None = None
+    deepgram_proxy: ParsedProxy | None = None
+    openrouter_proxy: ParsedProxy | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +102,8 @@ class CaptionPipeline:
         translate_mode: str = "off",
         shape_fa_for_obs: bool = False,
         browser_overlay: BrowserOverlayServer | None = None,
+        browser_en_style: str = DEFAULT_ENGLISH_STYLE,
+        browser_en_lines: int = DEFAULT_ENGLISH_MAX_LINES,
     ) -> None:
         self.state = state
         self.obs_writer = obs_writer
@@ -105,13 +116,27 @@ class CaptionPipeline:
         self._translate_mode = translate_mode
         self._shape_fa_for_obs = shape_fa_for_obs
         self._browser_overlay = browser_overlay
+        self._browser_en_style = browser_en_style
+        self._browser_en_lines = browser_en_lines
         self._lock = threading.Lock()
+
+    def set_browser_en_options(self, *, style: str, lines: int) -> None:
+        with self._lock:
+            self._browser_en_style = style
+            self._browser_en_lines = max(1, int(lines))
+        self._sync_browser_overlay()
 
     def _sync_browser_overlay(self) -> None:
         if self._browser_overlay is None:
             return
         with self._lock:
             en = self.state.display
+            en_words = self.state.committed_entries
+            en_prov = self.state.provisional_words
+            en_utt_id = self.state.utterance_id
+            en_utt_words = self.state.utterance_entries
+            en_style = self._browser_en_style
+            en_lines = self._browser_en_lines
             fa = self.translation_state.display if self.translation_state is not None else ""
             segs = (
                 [{"id": s.id, "text": s.text} for s in self.translation_state.segments]
@@ -126,6 +151,12 @@ class CaptionPipeline:
             translate_enabled=tr_enabled,
             persian_segments=segs,
             translate_flow=flow,
+            english_words=en_words,
+            english_provisional=en_prov,
+            english_utterance_id=en_utt_id,
+            english_utterance_words=en_utt_words,
+            english_style=en_style,
+            english_max_lines=en_lines,
         )
 
     def _format_fa_for_obs(self, text: str) -> str:
@@ -416,6 +447,21 @@ def run_preflight(
     obs_transport_factory: Callable[[str, int, str], OBSTransport] | None = None,
 ) -> PreflightResult:
     """Validate audio device, OBS authentication, and OBS Text inputs before opening paid APIs."""
+    from captioner.browser_overlay import ENGLISH_OVERLAY_STYLES
+
+    if config.browser_en_style not in ENGLISH_OVERLAY_STYLES:
+        raise ConfigError(
+            f"Invalid browser English style '{config.browser_en_style}'; "
+            f"expected one of {', '.join(ENGLISH_OVERLAY_STYLES)}."
+        )
+    if config.browser_en_lines < 1:
+        raise ConfigError("browser_en_lines must be >= 1.")
+    api_proxies = resolve_api_proxies(
+        proxy=config.proxy,
+        proxy_apis=config.proxy_apis,
+        deepgram_proxy=config.deepgram_proxy,
+        openrouter_proxy=config.openrouter_proxy,
+    )
     obs_password = require_obs_password()
     deepgram_key = require_deepgram_api_key() if require_deepgram else None
     openrouter_key = require_openrouter_api_key() if (config.translate and require_openrouter) else None
@@ -444,6 +490,8 @@ def run_preflight(
         obs_translation_source_info=fa_source_info,
         effective_translate_mode=effective_mode,
         openrouter_api_key=openrouter_key,
+        deepgram_proxy=api_proxies["deepgram"],
+        openrouter_proxy=api_proxies["openrouter"],
     )
 
 
@@ -475,6 +523,7 @@ class LiveSessionController:
         deepgram_connector_factory: Callable[[str], DeepgramConnector] | None = None,
         translator_factory: Callable[[str, CaptionerConfig], TextTranslator] | None = None,
         on_fatal_error: Callable[[Exception], None] | None = None,
+        browser_overlay: BrowserOverlayServer | None = None,
     ) -> None:
         self.config = config
         self._sd_module = sd_module
@@ -482,6 +531,7 @@ class LiveSessionController:
         self._deepgram_connector_factory = deepgram_connector_factory
         self._translator_factory = translator_factory
         self._on_fatal_error = on_fatal_error
+        self._external_browser_overlay = browser_overlay
 
         self._lock = threading.Lock()
         self._preflight: PreflightResult | None = None
@@ -491,9 +541,11 @@ class LiveSessionController:
         self._translation_worker: TranslationWorker | None = None
         self._obs_writer: OBSWriter | None = None
         self._capture: AudioCapture | PulseAudioCapture | None = None
+        self._deepgram_connector: DeepgramConnector | None = None
         self._deepgram: DeepgramStreamSession | None = None
         self._pipeline: CaptionPipeline | None = None
         self._browser_overlay: BrowserOverlayServer | None = None
+        self._owns_browser_overlay: bool = False
 
         self._running = False
         self._fatal_errors: list[Exception] = []
@@ -559,17 +611,46 @@ class LiveSessionController:
             )
             clause_buffer = TranslationClauseBuffer()
 
-        browser_overlay: BrowserOverlayServer | None = None
-        if self.config.browser_port is not None:
-            browser_overlay = BrowserOverlayServer(host=DEFAULT_BROWSER_HOST, port=self.config.browser_port)
+        browser_overlay: BrowserOverlayServer | None = self._external_browser_overlay
+        owns_browser_overlay = False
+        if browser_overlay is not None:
             try:
-                browser_overlay.start()
-                browser_overlay.publish("", "", translate_enabled=self.config.translate)
+                if not browser_overlay.is_running:
+                    browser_overlay.start()
+                browser_overlay.publish(
+                    "",
+                    "",
+                    translate_enabled=self.config.translate,
+                    english_style=self.config.browser_en_style,
+                    english_max_lines=self.config.browser_en_lines,
+                )
             except OSError as exc:
                 preflight.obs_transport.close()
                 raise OBSSourceError(
                     f"Unable to bind OBS Browser Source server on {DEFAULT_BROWSER_HOST}:{self.config.browser_port}: {exc}"
                 ) from exc
+        elif self.config.browser_port is not None:
+            browser_overlay = BrowserOverlayServer(host=DEFAULT_BROWSER_HOST, port=self.config.browser_port)
+            owns_browser_overlay = True
+            try:
+                browser_overlay.start()
+                browser_overlay.publish(
+                    "",
+                    "",
+                    translate_enabled=self.config.translate,
+                    english_style=self.config.browser_en_style,
+                    english_max_lines=self.config.browser_en_lines,
+                )
+            except OSError as exc:
+                preflight.obs_transport.close()
+                raise OBSSourceError(
+                    f"Unable to bind OBS Browser Source server on {DEFAULT_BROWSER_HOST}:{self.config.browser_port}: {exc}"
+                ) from exc
+
+        if browser_overlay is not None and hasattr(preflight.obs_transport, "refresh_browser_sources"):
+            refreshed = preflight.obs_transport.refresh_browser_sources(browser_overlay.port)
+            if refreshed:
+                logger.info("Auto-refreshed OBS Browser Source(s): %s", ", ".join(refreshed))
 
         capture = create_audio_capture(
             device=preflight.device,
@@ -601,6 +682,7 @@ class LiveSessionController:
                     key,
                     model=cfg.translate_model,
                     keyterms=cfg.keyterms,
+                    proxy=preflight.openrouter_proxy,
                 )
             )
             translator = tr_factory(preflight.openrouter_api_key, self.config)
@@ -636,10 +718,14 @@ class LiveSessionController:
             translate_mode=preflight.effective_translate_mode,
             shape_fa_for_obs=shape_fa_for_obs,
             browser_overlay=browser_overlay,
+            browser_en_style=self.config.browser_en_style,
+            browser_en_lines=self.config.browser_en_lines,
         )
         pipeline_ref.append(pipeline)
 
-        dg_factory = self._deepgram_connector_factory or (lambda key: SDKDeepgramConnector(key))
+        dg_factory = self._deepgram_connector_factory or (
+            lambda key: SDKDeepgramConnector(key, proxy=preflight.deepgram_proxy)
+        )
         connector = dg_factory(preflight.deepgram_api_key)
         listen_options = build_listen_options(
             sample_rate=preflight.sample_rate,
@@ -686,6 +772,13 @@ class LiveSessionController:
             preflight.obs_source_info.name,
             preflight.obs_source_info.input_kind,
         )
+        if browser_overlay is not None:
+            logger.info(
+                "English Browser Source: %s/en (style=%s, max_lines=%d)",
+                browser_overlay.base_url,
+                self.config.browser_en_style,
+                self.config.browser_en_lines,
+            )
         if self.config.translate:
             if preflight.effective_translate_mode == "browser" and browser_overlay is not None:
                 fa_target = f"{browser_overlay.base_url}/fa (and {browser_overlay.base_url}/ for dual)"
@@ -709,6 +802,13 @@ class LiveSessionController:
             self.config.line_width,
             self.config.hold_seconds,
         )
+        if preflight.deepgram_proxy is not None or preflight.openrouter_proxy is not None:
+            dg_route = preflight.deepgram_proxy.redacted_url if preflight.deepgram_proxy else "direct"
+            or_route = preflight.openrouter_proxy.redacted_url if preflight.openrouter_proxy else "direct"
+            if self.config.translate:
+                logger.info("API proxy routing: Deepgram=%s, OpenRouter=%s", dg_route, or_route)
+            else:
+                logger.info("API proxy routing: Deepgram=%s", dg_route)
 
         with self._lock:
             self._preflight = preflight
@@ -718,9 +818,11 @@ class LiveSessionController:
             self._translation_worker = translation_worker
             self._obs_writer = obs_writer
             self._capture = capture
+            self._deepgram_connector = connector
             self._deepgram = deepgram
             self._pipeline = pipeline
             self._browser_overlay = browser_overlay
+            self._owns_browser_overlay = owns_browser_overlay
             self._running = True
             self._fatal_errors.clear()
             self._last_reported_drops = 0
@@ -761,6 +863,12 @@ class LiveSessionController:
                 self._last_drop_log_at = now
 
         return self.get_snapshot()
+
+    def set_browser_en_options(self, *, style: str, lines: int) -> None:
+        with self._lock:
+            pipeline = self._pipeline
+        if pipeline is not None:
+            pipeline.set_browser_en_options(style=style, lines=lines)
 
     def clear_captions(self) -> None:
         with self._lock:
@@ -811,18 +919,22 @@ class LiveSessionController:
             capture = self._capture
             pipeline = self._pipeline
             translation_worker = self._translation_worker
+            deepgram_connector = self._deepgram_connector
             deepgram = self._deepgram
             obs_writer = self._obs_writer
             preflight = self._preflight
             browser_overlay = self._browser_overlay
+            owns_browser_overlay = getattr(self, "_owns_browser_overlay", True)
 
             self._capture = None
             self._pipeline = None
             self._translation_worker = None
+            self._deepgram_connector = None
             self._deepgram = None
             self._obs_writer = None
             self._preflight = None
             self._browser_overlay = None
+            self._owns_browser_overlay = False
 
         logger.info("Shutting down captioner...")
         if capture is not None:
@@ -833,8 +945,22 @@ class LiveSessionController:
             translation_worker.stop(timeout=1.5)
         if deepgram is not None:
             deepgram.stop(timeout=2.0)
+        if deepgram_connector is not None and hasattr(deepgram_connector, "close"):
+            try:
+                deepgram_connector.close()
+            except Exception:
+                pass
         if browser_overlay is not None:
-            browser_overlay.stop()
+            if owns_browser_overlay:
+                browser_overlay.stop()
+            else:
+                browser_overlay.publish(
+                    "",
+                    "",
+                    translate_enabled=self.config.translate,
+                    english_style=self.config.browser_en_style,
+                    english_max_lines=self.config.browser_en_lines,
+                )
         if obs_writer is not None:
             obs_writer.stop(clear_timeout=1.5)
         elif preflight is not None:

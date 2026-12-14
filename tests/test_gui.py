@@ -28,11 +28,13 @@ from captioner.gui import (
     build_config_from_fields,
     credential_status_summary,
     format_device_choice,
+    format_persian_for_tk,
     parse_device_choice,
     pick_font_family,
+    wrap_logical_text_to_width,
 )
 from captioner.obs_client import OBSSourceInfo, validate_text_input_settings
-from captioner.runner import LiveSessionController
+from captioner.runner import LiveSessionController, SessionSnapshot
 
 
 class FakeStream:
@@ -139,6 +141,25 @@ def test_gui_device_and_config_helpers(monkeypatch, tmp_path: Path) -> None:
     summary = credential_status_summary()
     assert summary == {"deepgram": True, "obs": False, "openrouter": True}
 
+    # Logical wrapping must split before Bidi visual reordering so line 1 starts the sentence.
+    wrapped = wrap_logical_text_to_width(
+        "سلام به همه دوستان عزیز امروز",
+        max_width_px=12,
+        measure_fn=len,
+    )
+    assert wrapped == "سلام به همه\nدوستان عزیز\nامروز"
+    shaped_tk = format_persian_for_tk(
+        "سلام به همه دوستان عزیز امروز",
+        needs_shaping=True,
+        max_width_px=12,
+        measure_fn=len,
+    )
+    lines = shaped_tk.split("\n")
+    assert len(lines) == 3
+    assert "ﻡﻼﺳ" in lines[0]
+    assert "ﺯﻭﺮﻣﺍ" in lines[2]
+    assert format_persian_for_tk("سلام دنیا", needs_shaping=False) == "سلام دنیا"
+
     terms = tmp_path / "terms.txt"
     terms.write_text("Deepgram\nOBS Studio\n", encoding="utf-8")
     cfg = build_config_from_fields(
@@ -161,6 +182,26 @@ def test_gui_device_and_config_helpers(monkeypatch, tmp_path: Path) -> None:
     assert cfg.translate is True
     assert cfg.translate_model == "google/gemini-2.5-flash"
     assert cfg.translate_line_width == 38
+
+    cfg_html = build_config_from_fields(
+        device_choice=label,
+        obs_host="127.0.0.1",
+        obs_port_raw="4455",
+        obs_source="Live Captions",
+        line_width_raw="42",
+        hold_seconds_raw="3.0",
+        keyterms_path="",
+        final_only=False,
+        translate=False,
+        translate_model="google/gemini-2.5-flash-lite",
+        translate_mode="auto",
+        translate_obs_source="Live Captions FA",
+        translate_line_width_raw="42",
+        browser_en_style="word-reveal",
+        browser_en_lines_raw="3",
+    )
+    assert cfg_html.browser_en_style == "word-reveal"
+    assert cfg_html.browser_en_lines == 3
 
     with pytest.raises(ConfigError, match="OBS Port"):
         build_config_from_fields(
@@ -245,14 +286,25 @@ def test_live_session_controller_with_dual_translation(monkeypatch) -> None:
         def close(self) -> None:
             pass
 
+    class FakeOBSTransportWithRefresh(FakeOBSTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refreshed_ports: list[int] = []
+
+        def refresh_browser_sources(self, port: int) -> list[str]:
+            self.refreshed_ports.append(port)
+            return ["Captions EN Browser"]
+
     sd_fake = FakeSoundDevice()
-    transport = FakeOBSTransport()
+    transport = FakeOBSTransportWithRefresh()
     cfg = CaptionerConfig(
         device="1",
         translate=True,
         translate_mode="separate",
         translate_obs_source="Live Captions FA",
         browser_port=0,
+        browser_en_style="utterance",
+        browser_en_lines=3,
     )
     controller = LiveSessionController(
         cfg,
@@ -274,6 +326,8 @@ def test_live_session_controller_with_dual_translation(monkeypatch) -> None:
         assert snap.english_text == "Hello webinar!"
         assert snap.persian_text == "سلام وبینار!"
         assert snap.translate_mode == "separate"
+        assert len(transport.refreshed_ports) == 1
+        assert ("Live Captions", "Hello webinar!") in transport.sent
 
         controller.clear_captions()
         snap_cleared = controller.get_snapshot()
@@ -311,5 +365,43 @@ def test_tk_app_mounts_toggles_and_closes_cleanly(monkeypatch) -> None:
         assert str(app.combo_model.cget("state")) == "normal"
         assert app.var_translate_model.get() == "google/gemini-2.5-flash-lite"
         assert app._fa_font in ("Vazirmatn", "Noto Sans Arabic", "Noto Naskh Arabic", "DejaVu Sans", "TkDefaultFont")
+        assert app._gui_browser_overlay is not None and app._gui_browser_overlay.is_running
+        assert tuple(app.combo_en_style.cget("values")) == ("combined", "broadcast", "word-reveal", "utterance")
+
+        # Persian preview shapes and Bidi-reorders for X11 Tk 8.6 Xft rendering.
+        app._apply_snapshot(
+            SessionSnapshot(
+                running=True,
+                deepgram_connected=True,
+                obs_connected=True,
+                translate_mode="browser",
+                translator_disabled=False,
+                dropped_blocks=0,
+                english_text="Hello everyone",
+                persian_text="سلام به همه دوستان.",
+            )
+        )
+        rendered_fa = str(app.lbl_preview_fa.cget("text"))
+        if app._needs_fa_shaping:
+            assert "ﻡﻼﺳ" in rendered_fa
+            assert "سلام" not in rendered_fa
+        else:
+            assert "سلام" in rendered_fa
+
+        # Even at minimum window size, action buttons and log stay visible and cards don't clip horizontally.
+        for geom in ("900x560", "880x520"):
+            root.geometry(geom)
+            root.update()
+            win_h = root.winfo_height()
+            win_w = root.winfo_width()
+            for btn in (app.btn_start, app.btn_stop, app.btn_clear):
+                assert btn.winfo_ismapped()
+                btn_bottom = (btn.winfo_rooty() - root.winfo_rooty()) + btn.winfo_height()
+                assert btn.winfo_height() > 0
+                assert btn_bottom <= win_h
+                assert (btn.winfo_rootx() - root.winfo_rootx()) + btn.winfo_width() <= win_w
+            assert app.txt_log.winfo_ismapped()
+            left_cards = app._left_canvas.winfo_children()[0]
+            assert left_cards.winfo_reqwidth() <= app._left_canvas.winfo_width()
     finally:
         app.on_close()
