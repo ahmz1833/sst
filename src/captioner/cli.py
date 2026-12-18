@@ -1,4 +1,4 @@
-"""Command-line entry point for the Deepgram-to-OBS live captioning tool."""
+"""Command-line entry point for the live HTML subtitle captioner (with optional legacy OBS support)."""
 
 from __future__ import annotations
 
@@ -28,17 +28,23 @@ from captioner.config import (
     DEFAULT_LINE_WIDTH,
     DEFAULT_OBS_FA_SHAPE,
     DEFAULT_OBS_HOST,
+    DEFAULT_OBS_LEGACY_SUPPORT,
     DEFAULT_OBS_PORT,
     DEFAULT_OBS_SOURCE,
+    DEFAULT_SUBTITLE_PRESET,
     DEFAULT_TRANSLATE_FLOW,
     DEFAULT_TRANSLATE_LINE_WIDTH,
     DEFAULT_TRANSLATE_MAX_LINES,
     DEFAULT_TRANSLATE_MODE,
     DEFAULT_TRANSLATE_MODEL,
     DEFAULT_TRANSLATE_OBS_SOURCE,
+    OVERLAY_COLOR_PRESET_NAMES,
+    OverlayColors,
     configure_logging,
     load_dotenv_if_present,
     load_keyterms,
+    parse_env_bool,
+    resolve_overlay_colors,
 )
 from captioner.obs_client import OBSConnectionError, OBSSourceError, OBSTransport
 from captioner.deepgram_client import DeepgramConnector
@@ -59,20 +65,109 @@ def _env_int(name: str, default: int) -> int:
 
 def _add_obs_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--obs-legacy-support",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Enable optional legacy OBS WebSocket v5 Text source integration "
+            "(defaults to OBS_LEGACY_SUPPORT env var, default: false)."
+        ),
+    )
+    parser.add_argument(
         "--obs-host",
         default=os.environ.get("OBS_WEBSOCKET_HOST", DEFAULT_OBS_HOST),
-        help=f"OBS WebSocket host (default: {DEFAULT_OBS_HOST}).",
+        help=f"[legacy OBS] OBS WebSocket host (default: {DEFAULT_OBS_HOST}).",
     )
     parser.add_argument(
         "--obs-port",
         type=int,
         default=_env_int("OBS_WEBSOCKET_PORT", DEFAULT_OBS_PORT),
-        help=f"OBS WebSocket port (default: {DEFAULT_OBS_PORT}).",
+        help=f"[legacy OBS] OBS WebSocket port (default: {DEFAULT_OBS_PORT}).",
     )
     parser.add_argument(
         "--obs-source",
         default=os.environ.get("OBS_CAPTION_SOURCE", DEFAULT_OBS_SOURCE),
-        help=f"OBS Text source name for English captions (default: '{DEFAULT_OBS_SOURCE}').",
+        help=f"[legacy OBS] OBS Text source name for English captions (default: '{DEFAULT_OBS_SOURCE}').",
+    )
+
+
+def _add_overlay_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--browser-port",
+        type=int,
+        default=DEFAULT_BROWSER_PORT,
+        help=f"Local HTTP/SSE port for the HTML subtitle overlay (default: {DEFAULT_BROWSER_PORT}).",
+    )
+    parser.add_argument(
+        "--no-browser-server",
+        action="store_true",
+        help="Disable the local HTML subtitle HTTP/SSE overlay server.",
+    )
+    parser.add_argument(
+        "--browser-en-style",
+        choices=ENGLISH_OVERLAY_STYLES,
+        default=os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE),
+        help=(
+            "English HTML subtitle display style: 'combined' (rolling lines + soft word fade + muted interims), "
+            "'broadcast' (rolling lines + muted interims), 'word-reveal' (word animation + active highlight), "
+            "or 'utterance' (phrase-by-phrase card) (default: combined)."
+        ),
+    )
+    parser.add_argument(
+        "--browser-en-lines",
+        type=int,
+        default=_env_int("BROWSER_EN_LINES", DEFAULT_BROWSER_EN_LINES),
+        help=f"Maximum visible lines in the English HTML subtitle overlay (default: {DEFAULT_BROWSER_EN_LINES}).",
+    )
+    parser.add_argument(
+        "--subtitle-preset",
+        choices=OVERLAY_COLOR_PRESET_NAMES,
+        default=None,
+        help=(
+            "HTML subtitle color preset: "
+            f"{', '.join(OVERLAY_COLOR_PRESET_NAMES)} "
+            f"(defaults to SUBTITLE_PRESET env var, default: {DEFAULT_SUBTITLE_PRESET})."
+        ),
+    )
+    parser.add_argument(
+        "--subtitle-page-bg",
+        default=None,
+        help="HTML subtitle page/canvas background CSS color (env: SUBTITLE_PAGE_BG, e.g. transparent, #000000, #00b140).",
+    )
+    parser.add_argument(
+        "--subtitle-card-bg",
+        default=None,
+        help="HTML subtitle box background CSS color (env: SUBTITLE_CARD_BG, e.g. 'rgba(12, 15, 22, 0.85)', transparent).",
+    )
+    parser.add_argument(
+        "--subtitle-card-border",
+        default=None,
+        help="HTML subtitle box border CSS color (env: SUBTITLE_CARD_BORDER).",
+    )
+    parser.add_argument(
+        "--subtitle-en-color",
+        default=None,
+        help="HTML subtitle English text CSS color (env: SUBTITLE_EN_COLOR, e.g. #f4f7fc).",
+    )
+    parser.add_argument(
+        "--subtitle-en-interim-color",
+        default=None,
+        help="HTML subtitle English interim/live text CSS color (env: SUBTITLE_EN_INTERIM_COLOR).",
+    )
+    parser.add_argument(
+        "--subtitle-en-active-color",
+        default=None,
+        help="HTML subtitle English active word highlight CSS color (env: SUBTITLE_EN_ACTIVE_COLOR).",
+    )
+    parser.add_argument(
+        "--subtitle-fa-color",
+        default=None,
+        help="HTML subtitle Persian text CSS color (env: SUBTITLE_FA_COLOR; 'auto' uses #ffe48f in dual and #ffffff in /fa).",
+    )
+    parser.add_argument(
+        "--subtitle-shadow-color",
+        default=None,
+        help="HTML subtitle text shadow CSS color (env: SUBTITLE_SHADOW_COLOR; use 'transparent' to disable).",
     )
 
 
@@ -80,7 +175,7 @@ def _add_translation_args(parser: argparse.ArgumentParser, *, include_layout: bo
     parser.add_argument(
         "--translate",
         action="store_true",
-        help="Enable live English-to-Persian translation via OpenRouter and show both captions in OBS.",
+        help="Enable live English-to-Persian translation via OpenRouter.",
     )
     parser.add_argument(
         "--translate-model",
@@ -92,44 +187,17 @@ def _add_translation_args(parser: argparse.ArgumentParser, *, include_layout: bo
         choices=("auto", "browser", "separate", "combined"),
         default=DEFAULT_TRANSLATE_MODE,
         help=(
-            "How to show both captions in OBS: 'browser' keeps English in --obs-source and "
-            "serves Persian/Dual via OBS Browser Source, 'separate' uses --translate-obs-source, "
-            "'combined' stacks both in --obs-source, 'auto' uses separate if --translate-obs-source "
-            "exists else browser (default: auto)."
+            "Subtitle delivery mode for translation: 'browser' (HTML overlay, default when OBS_LEGACY_SUPPORT=false), "
+            "'auto' (HTML overlay by default; or legacy OBS separate source if OBS_LEGACY_SUPPORT=true), "
+            "'separate' [legacy OBS], or 'combined' [legacy OBS] (default: auto)."
         ),
     )
     parser.add_argument(
         "--translate-obs-source",
         default=os.environ.get("OBS_TRANSLATION_SOURCE", DEFAULT_TRANSLATE_OBS_SOURCE),
-        help=f"OBS Text source name for Persian captions (default: '{DEFAULT_TRANSLATE_OBS_SOURCE}').",
+        help=f"[legacy OBS] OBS Text source name for Persian captions (default: '{DEFAULT_TRANSLATE_OBS_SOURCE}').",
     )
-    parser.add_argument(
-        "--browser-port",
-        type=int,
-        default=DEFAULT_BROWSER_PORT,
-        help=f"Local HTTP/SSE port for OBS Browser Source overlay (default: {DEFAULT_BROWSER_PORT}).",
-    )
-    parser.add_argument(
-        "--no-browser-server",
-        action="store_true",
-        help="Disable the local OBS Browser Source HTTP/SSE overlay server.",
-    )
-    parser.add_argument(
-        "--browser-en-style",
-        choices=ENGLISH_OVERLAY_STYLES,
-        default=os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE),
-        help=(
-            "English HTML Browser Source display style: 'combined' (rolling lines + soft word fade + muted interims), "
-            "'broadcast' (rolling lines + muted interims), 'word-reveal' (word animation + active highlight), "
-            "or 'utterance' (phrase-by-phrase card) (default: combined)."
-        ),
-    )
-    parser.add_argument(
-        "--browser-en-lines",
-        type=int,
-        default=_env_int("BROWSER_EN_LINES", DEFAULT_BROWSER_EN_LINES),
-        help=f"Maximum visible lines in English HTML Browser Source (default: {DEFAULT_BROWSER_EN_LINES}).",
-    )
+    _add_overlay_args(parser)
     if include_layout:
         parser.add_argument(
             "--translate-line-width",
@@ -163,7 +231,7 @@ def _add_translation_args(parser: argparse.ArgumentParser, *, include_layout: bo
             choices=("auto", "on", "off"),
             default=DEFAULT_OBS_FA_SHAPE,
             help=(
-                "Shape and RTL-reorder Persian text for OBS Text (FreeType 2) sources: "
+                "[legacy OBS] Shape and RTL-reorder Persian text for OBS Text (FreeType 2) sources: "
                 "'auto' enables on text_ft2_source* inputs (default: auto)."
             ),
         )
@@ -201,7 +269,7 @@ def _add_proxy_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m captioner",
-        description="Live English hard subtitles via Deepgram Nova-3 and OBS WebSocket v5.",
+        description="Live English & Persian HTML subtitles via Deepgram Nova-3 (optional legacy OBS support).",
     )
     parser.add_argument(
         "-v",
@@ -220,7 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
     # `check`
     check_parser = subparsers.add_parser(
         "check",
-        help="Validate audio device, OBS authentication, and Text source, then run a private input meter.",
+        help="Validate audio device and configuration (plus OBS if OBS_LEGACY_SUPPORT=true), then run a private level meter.",
     )
     check_parser.add_argument(
         "--device",
@@ -242,7 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument(
         "--no-meter",
         action="store_true",
-        help="Validate device and OBS configuration only without opening the level meter.",
+        help="Validate device and configuration only without opening the level meter.",
     )
     _add_obs_args(check_parser)
     _add_translation_args(check_parser, include_layout=False)
@@ -251,7 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     # `run`
     run_parser = subparsers.add_parser(
         "run",
-        help="Start live audio capture, Deepgram transcription, and OBS caption updates.",
+        help="Start live audio capture, Deepgram transcription, and HTML subtitle overlay updates.",
     )
     run_parser.add_argument(
         "--device",
@@ -303,7 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--coalesce-ms",
         type=int,
         default=DEFAULT_COALESCE_MS,
-        help=f"Interim OBS update coalescing interval in ms (default: {DEFAULT_COALESCE_MS}).",
+        help=f"[legacy OBS] Interim OBS update coalescing interval in ms (default: {DEFAULT_COALESCE_MS}).",
     )
     run_parser.add_argument(
         "--final-only",
@@ -411,6 +479,36 @@ def _extract_proxy_config(args: argparse.Namespace) -> tuple[str | None, tuple[s
     return (proxy, proxy_apis, deepgram_proxy, openrouter_proxy)
 
 
+def _extract_obs_legacy_support(args: argparse.Namespace) -> bool:
+    cli_val = getattr(args, "obs_legacy_support", None)
+    if cli_val is not None:
+        return bool(cli_val)
+    return parse_env_bool("OBS_LEGACY_SUPPORT", default=DEFAULT_OBS_LEGACY_SUPPORT)
+
+
+def _extract_subtitle_colors(args: argparse.Namespace) -> OverlayColors:
+    def _pick(attr: str, env_var: str) -> str | None:
+        cli_val = getattr(args, attr, None)
+        if cli_val is not None:
+            return str(cli_val)
+        env_val = os.environ.get(env_var)
+        if env_val is not None and env_val.strip():
+            return env_val
+        return None
+
+    return resolve_overlay_colors(
+        preset=_pick("subtitle_preset", "SUBTITLE_PRESET"),
+        page_bg=_pick("subtitle_page_bg", "SUBTITLE_PAGE_BG"),
+        card_bg=_pick("subtitle_card_bg", "SUBTITLE_CARD_BG"),
+        card_border=_pick("subtitle_card_border", "SUBTITLE_CARD_BORDER"),
+        en_color=_pick("subtitle_en_color", "SUBTITLE_EN_COLOR"),
+        en_interim_color=_pick("subtitle_en_interim_color", "SUBTITLE_EN_INTERIM_COLOR"),
+        en_active_color=_pick("subtitle_en_active_color", "SUBTITLE_EN_ACTIVE_COLOR"),
+        fa_color=_pick("subtitle_fa_color", "SUBTITLE_FA_COLOR"),
+        shadow_color=_pick("subtitle_shadow_color", "SUBTITLE_SHADOW_COLOR"),
+    )
+
+
 def _cmd_check(
     args: argparse.Namespace,
     *,
@@ -420,10 +518,13 @@ def _cmd_check(
 ) -> int:
     out = stdout or sys.stdout
     _validate_positive_args(args)
+    obs_legacy_support = _extract_obs_legacy_support(args)
+    subtitle_colors = _extract_subtitle_colors(args)
     proxy, proxy_apis, deepgram_proxy, openrouter_proxy = _extract_proxy_config(args)
     browser_port = None if getattr(args, "no_browser_server", False) else args.browser_port
     config = CaptionerConfig(
         device=args.device,
+        obs_legacy_support=obs_legacy_support,
         obs_host=args.obs_host,
         obs_port=args.obs_port,
         obs_source=args.obs_source,
@@ -435,6 +536,7 @@ def _cmd_check(
         browser_port=browser_port,
         browser_en_style=args.browser_en_style,
         browser_en_lines=args.browser_en_lines,
+        subtitle_colors=subtitle_colors,
         proxy=proxy,
         proxy_apis=proxy_apis,
         deepgram_proxy=deepgram_proxy,
@@ -452,23 +554,28 @@ def _cmd_check(
             f"OK: Audio source [{preflight.device.cli_id}] '{preflight.device.name}' "
             f"(channels={preflight.device.max_input_channels}, rate={preflight.sample_rate} Hz, format=mono linear16)\n"
         )
-        out.write(
-            f"OK: OBS WebSocket {config.obs_host}:{config.obs_port} authenticated; "
-            f"source '{preflight.obs_source_info.name}' "
-            f"(type={preflight.obs_source_info.input_kind}, read_from_file=False)\n"
-        )
+        if preflight.obs_source_info is not None:
+            out.write(
+                f"OK: OBS WebSocket {config.obs_host}:{config.obs_port} authenticated; "
+                f"source '{preflight.obs_source_info.name}' "
+                f"(type={preflight.obs_source_info.input_kind}, read_from_file=False)\n"
+            )
+        else:
+            out.write("OK: OBS legacy support disabled (OBS_LEGACY_SUPPORT=false; HTML subtitle overlay mode)\n")
         if browser_port is not None:
             out.write(
-                f"OK: English Browser Source overlay http://127.0.0.1:{browser_port}/en "
-                f"(style={config.browser_en_style}, lines={config.browser_en_lines})\n"
+                f"OK: HTML subtitle overlay http://127.0.0.1:{browser_port}/ "
+                f"(dual), /en (style={config.browser_en_style}, lines={config.browser_en_lines}), /fa\n"
             )
         if config.translate:
             if preflight.effective_translate_mode == "browser" and browser_port is not None:
                 fa_target = f"http://127.0.0.1:{browser_port}/fa (and / for dual)"
             elif preflight.obs_translation_source_info is not None:
                 fa_target = preflight.obs_translation_source_info.name
-            else:
+            elif preflight.obs_source_info is not None:
                 fa_target = config.obs_source
+            else:
+                fa_target = "local preview"
             out.write(
                 f"OK: Persian translation configured (model={config.translate_model}, "
                 f"mode={preflight.effective_translate_mode}, target='{fa_target}')\n"
@@ -479,7 +586,8 @@ def _cmd_check(
             out.write(f"OK: API proxy routing (Deepgram={dg_route}, OpenRouter={or_route})\n")
         out.flush()
     finally:
-        preflight.obs_transport.close()
+        if preflight.obs_transport is not None:
+            preflight.obs_transport.close()
 
     if not args.no_meter:
         duration = None if args.duration <= 0 else float(args.duration)
@@ -502,11 +610,14 @@ def _cmd_run(
     translator_factory: Callable[[str, CaptionerConfig], TextTranslator] | None = None,
 ) -> int:
     _validate_positive_args(args)
+    obs_legacy_support = _extract_obs_legacy_support(args)
+    subtitle_colors = _extract_subtitle_colors(args)
     proxy, proxy_apis, deepgram_proxy, openrouter_proxy = _extract_proxy_config(args)
     keyterms = load_keyterms(args.keyterms_file) if args.keyterms_file else ()
     browser_port = None if getattr(args, "no_browser_server", False) else args.browser_port
     config = CaptionerConfig(
         device=args.device,
+        obs_legacy_support=obs_legacy_support,
         obs_host=args.obs_host,
         obs_port=args.obs_port,
         obs_source=args.obs_source,
@@ -531,6 +642,7 @@ def _cmd_run(
         browser_port=browser_port,
         browser_en_style=args.browser_en_style,
         browser_en_lines=args.browser_en_lines,
+        subtitle_colors=subtitle_colors,
         proxy=proxy,
         proxy_apis=proxy_apis,
         deepgram_proxy=deepgram_proxy,
@@ -592,10 +704,13 @@ def main(
             from captioner.gui import launch_gui
 
             _validate_positive_args(args)
+            obs_legacy_support = _extract_obs_legacy_support(args)
+            subtitle_colors = _extract_subtitle_colors(args)
             proxy, proxy_apis, deepgram_proxy, openrouter_proxy = _extract_proxy_config(args)
             browser_port = None if getattr(args, "no_browser_server", False) else args.browser_port
             initial_config = CaptionerConfig(
                 device=args.device,
+                obs_legacy_support=obs_legacy_support,
                 obs_host=args.obs_host,
                 obs_port=args.obs_port,
                 obs_source=args.obs_source,
@@ -615,6 +730,7 @@ def main(
                 browser_port=browser_port,
                 browser_en_style=args.browser_en_style,
                 browser_en_lines=args.browser_en_lines,
+                subtitle_colors=subtitle_colors,
                 proxy=proxy,
                 proxy_apis=proxy_apis,
                 deepgram_proxy=deepgram_proxy,

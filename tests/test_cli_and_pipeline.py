@@ -152,14 +152,58 @@ def test_end_to_end_pipeline_with_synthetic_events_and_outage() -> None:
     assert transport.sent_texts[-1] == ""
 
 
-def test_run_live_startup_clear_and_clean_shutdown(monkeypatch) -> None:
+def test_pipeline_obs_agnostic_without_obs_writer() -> None:
+    import json
+
+    from captioner.browser_overlay import BrowserOverlayServer
+    from captioner.config import OVERLAY_COLOR_PRESETS, OverlayColors
+    from captioner.translator import TranslationState
+
+    clock = FakeClock(0.0)
+    overlay = BrowserOverlayServer(host="127.0.0.1", port=0, colors=OverlayColors(en_color="#00ff88"))
+    en_state = CaptionState(line_width=42, hold_seconds=3.0)
+    fa_state = TranslationState(line_width=42, hold_seconds=3.5)
+    pipeline = CaptionPipeline(
+        en_state,
+        obs_writer=None,
+        clock=clock,
+        translation_state=fa_state,
+        translate_mode="browser",
+        browser_overlay=overlay,
+        browser_colors=OverlayColors(en_color="#00ff88"),
+    )
+
+    pipeline.handle_event(
+        TranscriptEvent(session_id=1, text="Hello world.", is_final=True, speech_final=True, start=0.0, duration=0.5)
+    )
+    pipeline.handle_translation(1, "سلام دنیا.")
+    snap = json.loads(overlay.snapshot_json())
+    assert snap["english"] == "Hello world."
+    assert snap["persian"] == "سلام دنیا."
+    assert snap["colors"]["en_color"] == "#00ff88"
+    assert pipeline.current_displays() == {}
+
+    pipeline.set_browser_colors(OVERLAY_COLOR_PRESETS["light"])
+    snap_light = json.loads(overlay.snapshot_json())
+    assert snap_light["colors"] == OVERLAY_COLOR_PRESETS["light"].to_dict()
+
+    pipeline.clear_captions()
+    snap_cleared = json.loads(overlay.snapshot_json())
+    assert snap_cleared["english"] == ""
+    assert snap_cleared["persian"] == ""
+
+
+def test_run_live_obs_agnostic_default_and_legacy_obs_opt_in(monkeypatch) -> None:
+    import os
+    import signal
     import threading
     import time
     from contextlib import contextmanager
     from deepgram.core.events import EventType
 
     monkeypatch.setenv("DEEPGRAM_API_KEY", "dg_secret_live_check")
-    monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "obs_secret_live_check")
+    monkeypatch.delenv("OBS_WEBSOCKET_PASSWORD", raising=False)
+    monkeypatch.delenv("OBS_LEGACY_SUPPORT", raising=False)
 
     class FakeStream:
         def __init__(self, **kwargs) -> None:
@@ -226,36 +270,58 @@ def test_run_live_startup_clear_and_clean_shutdown(monkeypatch) -> None:
             self.sockets.append(sock)
             yield sock
 
-    sd_fake = LiveFakeSD()
-    transport = FakeOBSTransport()
-    connector = FakeLiveConnector()
+    def _run_and_stop(argv, *, obs_factory):
+        sd_fake = LiveFakeSD()
+        connector = FakeLiveConnector()
 
-    def trigger_sigint() -> None:
-        deadline = time.monotonic() + 2.0
-        while not connector.sockets and time.monotonic() < deadline:
-            time.sleep(0.01)
-        import os
-        import signal
-        os.kill(os.getpid(), signal.SIGINT)
+        def trigger_sigint() -> None:
+            deadline = time.monotonic() + 2.0
+            while not connector.sockets and time.monotonic() < deadline:
+                time.sleep(0.01)
+            os.kill(os.getpid(), signal.SIGINT)
 
-    stopper = threading.Thread(target=trigger_sigint, daemon=True)
-    stopper.start()
+        stopper = threading.Thread(target=trigger_sigint, daemon=True)
+        stopper.start()
+        rc = main(
+            argv,
+            sd_module=sd_fake,
+            obs_transport_factory=obs_factory,
+            deepgram_connector_factory=lambda key: connector,
+            dotenv_path=None,
+            api_key_file=None,
+        )
+        stopper.join(timeout=1.0)
+        return rc, sd_fake, connector
 
-    rc = main(
-        ["run", "--device", "3"],
-        sd_module=sd_fake,
-        obs_transport_factory=lambda h, p, pwd: transport,
-        deepgram_connector_factory=lambda key: connector,
-        dotenv_path=None,
-        api_key_file=None,
+    # 1. Default (OBS_LEGACY_SUPPORT=false): runs without OBS_WEBSOCKET_PASSWORD or OBS transport.
+    obs_called = {"count": 0}
+
+    def fail_if_obs_called(h, p, pwd):
+        obs_called["count"] += 1
+        raise AssertionError("OBS transport should not be opened when OBS_LEGACY_SUPPORT is false")
+
+    rc_default, sd_default, conn_default = _run_and_stop(
+        ["run", "--device", "3", "--browser-port", "0", "--subtitle-en-color", "#00ff88"],
+        obs_factory=fail_if_obs_called,
     )
-    stopper.join(timeout=1.0)
+    assert rc_default == 0
+    assert obs_called["count"] == 0
+    assert sd_default.streams[0].started is True
+    assert sd_default.streams[0].stopped is True
+    assert sd_default.streams[0].closed is True
+    assert conn_default.sockets[0].close_streams == 1
 
-    assert rc == 0
-    assert sd_fake.streams[0].started is True
-    assert sd_fake.streams[0].stopped is True
-    assert sd_fake.streams[0].closed is True
-    assert connector.sockets[0].close_streams == 1
+    # 2. Legacy OBS opt-in via OBS_LEGACY_SUPPORT=true: clears OBS on startup and shutdown.
+    monkeypatch.setenv("OBS_LEGACY_SUPPORT", "true")
+    monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "obs_secret_live_check")
+    transport = FakeOBSTransport()
+    rc_obs, sd_obs, conn_obs = _run_and_stop(
+        ["run", "--device", "3", "--browser-port", "0"],
+        obs_factory=lambda h, p, pwd: transport,
+    )
+    assert rc_obs == 0
+    assert sd_obs.streams[0].closed is True
+    assert conn_obs.sockets[0].close_streams == 1
     assert transport.sent_texts[0] == ""  # Startup clear.
     assert transport.sent_texts[-1] == ""  # Bounded final clear.
 
@@ -274,19 +340,32 @@ def test_cli_devices_without_credentials(monkeypatch) -> None:
     assert "HDMI Output" not in text
 
 
-def test_cli_check_validates_without_deepgram_key(monkeypatch) -> None:
+def test_cli_check_validates_obs_agnostic_default_and_legacy_opt_in(monkeypatch) -> None:
     monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
-    monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "super_secret_obs_pw")
+    monkeypatch.delenv("OBS_WEBSOCKET_PASSWORD", raising=False)
+    monkeypatch.delenv("OBS_LEGACY_SUPPORT", raising=False)
 
     sd_fake = FakeSoundDevice(_sample_devices(), supported_rates_by_id={3: {48000}})
-    transport = FakeOBSTransport()
     out = io.StringIO()
     err = io.StringIO()
 
+    def fail_if_obs_called(h, p, pwd):
+        raise AssertionError("OBS must not be contacted when OBS_LEGACY_SUPPORT is false")
+
+    # 1. Default OBS-agnostic check requires neither Deepgram nor OBS password.
     rc = main(
-        ["check", "--device", "3", "--no-meter"],
+        [
+            "check",
+            "--device",
+            "3",
+            "--no-meter",
+            "--subtitle-preset",
+            "chroma-green",
+            "--subtitle-en-color",
+            "#00ffaa",
+        ],
         sd_module=sd_fake,
-        obs_transport_factory=lambda h, p, pwd: transport,
+        obs_transport_factory=fail_if_obs_called,
         stdout=out,
         stderr=err,
         dotenv_path=None,
@@ -294,12 +373,74 @@ def test_cli_check_validates_without_deepgram_key(monkeypatch) -> None:
     )
     assert rc == 0
     assert "OK: Audio source [3]" in out.getvalue()
-    assert "read_from_file=False" in out.getvalue()
-    assert "super_secret_obs_pw" not in out.getvalue()
+    assert "OBS_LEGACY_SUPPORT=false" in out.getvalue()
+    assert "HTML subtitle overlay" in out.getvalue()
+
+    # 2. Invalid color flag fails preflight cleanly.
+    err_color = io.StringIO()
+    rc_color = main(
+        ["check", "--device", "3", "--no-meter", "--subtitle-en-color", "not-a-color"],
+        sd_module=sd_fake,
+        obs_transport_factory=fail_if_obs_called,
+        stderr=err_color,
+        dotenv_path=None,
+        api_key_file=None,
+    )
+    assert rc_color == 1
+    assert "Invalid CSS color" in err_color.getvalue()
+
+    # 3. OBS-only translate mode fails cleanly when OBS_LEGACY_SUPPORT=false.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or_test")
+    err_mode = io.StringIO()
+    rc_mode = main(
+        ["check", "--device", "3", "--no-meter", "--translate", "--translate-mode", "separate"],
+        sd_module=sd_fake,
+        obs_transport_factory=fail_if_obs_called,
+        stderr=err_mode,
+        dotenv_path=None,
+        api_key_file=None,
+    )
+    assert rc_mode == 1
+    assert "OBS_LEGACY_SUPPORT=true" in err_mode.getvalue()
+
+    # 4. Invalid OBS_LEGACY_SUPPORT env value fails cleanly.
+    monkeypatch.setenv("OBS_LEGACY_SUPPORT", "maybe")
+    err_bool = io.StringIO()
+    rc_bool = main(
+        ["check", "--device", "3", "--no-meter"],
+        sd_module=sd_fake,
+        obs_transport_factory=fail_if_obs_called,
+        stderr=err_bool,
+        dotenv_path=None,
+        api_key_file=None,
+    )
+    assert rc_bool == 1
+    assert "OBS_LEGACY_SUPPORT" in err_bool.getvalue()
+
+    # 5. Legacy OBS mode via OBS_LEGACY_SUPPORT=true validates OBS without Deepgram key.
+    monkeypatch.setenv("OBS_LEGACY_SUPPORT", "true")
+    monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "super_secret_obs_pw")
+    transport = FakeOBSTransport()
+    out_obs = io.StringIO()
+    err_obs = io.StringIO()
+    rc_obs = main(
+        ["check", "--device", "3", "--no-meter"],
+        sd_module=sd_fake,
+        obs_transport_factory=lambda h, p, pwd: transport,
+        stdout=out_obs,
+        stderr=err_obs,
+        dotenv_path=None,
+        api_key_file=None,
+    )
+    assert rc_obs == 0
+    assert "OK: Audio source [3]" in out_obs.getvalue()
+    assert "read_from_file=False" in out_obs.getvalue()
+    assert "super_secret_obs_pw" not in out_obs.getvalue()
 
 
 def test_cli_run_preflight_blocks_billable_deepgram_on_bad_config(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("DEEPGRAM_API_KEY", "dg_secret_123")
+    monkeypatch.setenv("OBS_LEGACY_SUPPORT", "true")
     monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "obs_secret_456")
 
     sd_fake = FakeSoundDevice(_sample_devices(), supported_rates_by_id={3: {48000}})
@@ -309,7 +450,7 @@ def test_cli_run_preflight_blocks_billable_deepgram_on_bad_config(monkeypatch, t
         deepgram_called["count"] += 1
         raise AssertionError("Deepgram should not be opened when local preflight fails")
 
-    # 1. File-backed OBS source fails before Deepgram.
+    # 1. File-backed OBS source fails before Deepgram (in legacy OBS mode).
     err = io.StringIO()
     rc = main(
         ["run", "--device", "3"],
@@ -324,7 +465,7 @@ def test_cli_run_preflight_blocks_billable_deepgram_on_bad_config(monkeypatch, t
     assert "Read from file" in err.getvalue()
     assert deepgram_called["count"] == 0
 
-    # 2. Bad OBS password fails before Deepgram.
+    # 2. Bad OBS password fails before Deepgram (in legacy OBS mode).
     class BadAuthTransport(FakeOBSTransport):
         def connect(self) -> None:
             raise OBSAuthError("OBS WebSocket authentication failed at 127.0.0.1:4455")
@@ -343,7 +484,9 @@ def test_cli_run_preflight_blocks_billable_deepgram_on_bad_config(monkeypatch, t
     assert "authentication failed" in err2.getvalue()
     assert deepgram_called["count"] == 0
 
-    # 3. Missing keyterms file fails before Deepgram.
+    # 3. Missing keyterms file fails before Deepgram (in default OBS-agnostic mode).
+    monkeypatch.delenv("OBS_LEGACY_SUPPORT", raising=False)
+    monkeypatch.delenv("OBS_WEBSOCKET_PASSWORD", raising=False)
     err3 = io.StringIO()
     rc3 = main(
         ["run", "--device", "3", "--keyterms-file", str(tmp_path / "nope.txt")],
@@ -362,11 +505,13 @@ def test_cli_run_preflight_blocks_billable_deepgram_on_bad_config(monkeypatch, t
 def test_cli_loads_dotenv_without_overwriting_exported_env(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
     monkeypatch.delenv("OBS_WEBSOCKET_PASSWORD", raising=False)
+    monkeypatch.delenv("OBS_LEGACY_SUPPORT", raising=False)
     monkeypatch.setenv("OBS_CAPTION_SOURCE", "Explicit Shell Source")
 
     dotenv = tmp_path / ".env"
     dotenv.write_text(
         "# Local credentials\n"
+        "OBS_LEGACY_SUPPORT=true\n"
         'export OBS_WEBSOCKET_PASSWORD="pw#from_dotenv"\n'
         "OBS_CAPTION_SOURCE=Ignored Dotenv Source\n"
         "OBS_WEBSOCKET_PORT=4466\n",
@@ -496,8 +641,9 @@ def test_dual_obs_captions_separate_and_combined_modes(monkeypatch, tmp_path: Pa
     assert transport_ft2.sent_by_source[-1] == ("Live Captions FA", expected_shaped)
     assert pipeline_ft2.translation_state.display == "سلام به همه."
 
-    # 3. CLI auto mode picks 'browser' when Live Captions FA does not exist, and accepts --translate-model.
-    monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "obs_pw")
+    # 3. CLI auto mode picks 'browser' in OBS-agnostic mode (no OBS password needed) and in legacy OBS fallback.
+    monkeypatch.delenv("OBS_LEGACY_SUPPORT", raising=False)
+    monkeypatch.delenv("OBS_WEBSOCKET_PASSWORD", raising=False)
     api_file = tmp_path / "api"
     api_file.write_text("sk-or-v1-test-bare-key\n", encoding="utf-8")
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
@@ -508,7 +654,6 @@ def test_dual_obs_captions_separate_and_combined_modes(monkeypatch, tmp_path: Pa
     rc = main(
         ["check", "--device", "3", "--no-meter", "--translate", "--translate-model", "google/gemini-2.5-flash"],
         sd_module=sd_fake,
-        obs_transport_factory=lambda h, p, pwd: FakeOBSTransport(existing_sources={"Live Captions"}),
         stdout=out,
         stderr=err,
         dotenv_path=None,
@@ -518,6 +663,31 @@ def test_dual_obs_captions_separate_and_combined_modes(monkeypatch, tmp_path: Pa
     assert "mode=browser" in out.getvalue()
     assert "google/gemini-2.5-flash" in out.getvalue()
     assert "sk-or-v1-test-bare-key" not in out.getvalue()
+
+    # Legacy OBS auto mode also falls back to 'browser' when Live Captions FA does not exist.
+    monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "obs_pw")
+    out_legacy = io.StringIO()
+    err_legacy = io.StringIO()
+    rc_legacy = main(
+        [
+            "check",
+            "--obs-legacy-support",
+            "--device",
+            "3",
+            "--no-meter",
+            "--translate",
+            "--translate-model",
+            "google/gemini-2.5-flash",
+        ],
+        sd_module=sd_fake,
+        obs_transport_factory=lambda h, p, pwd: FakeOBSTransport(existing_sources={"Live Captions"}),
+        stdout=out_legacy,
+        stderr=err_legacy,
+        dotenv_path=None,
+        api_key_file=api_file,
+    )
+    assert rc_legacy == 0
+    assert "mode=browser" in out_legacy.getvalue()
 
     # 4. Pipeline sends full finalized English text to translator even when English OBS wraps to 2 lines.
     translated_clauses: list[str] = []

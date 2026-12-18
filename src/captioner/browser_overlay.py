@@ -1,4 +1,4 @@
-"""Local HTTP + SSE server for OBS Browser Source English, Persian RTL, and Dual captions."""
+"""Local HTTP + SSE server for HTML English, Persian RTL, and Dual live subtitle overlays."""
 
 from __future__ import annotations
 
@@ -8,6 +8,14 @@ import queue
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Sequence
+
+from captioner.config import (
+    DEFAULT_SUBTITLE_FA_DUAL_COLOR,
+    DEFAULT_SUBTITLE_FA_SOLO_COLOR,
+    OVERLAY_COLOR_PRESETS,
+    OverlayColors,
+    is_transparent_color,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -19,10 +27,16 @@ DEFAULT_ENGLISH_STYLE = "combined"
 DEFAULT_ENGLISH_MAX_LINES = 2
 
 
-def _build_overlay_html(mode: str) -> str:
-    """Return self-contained transparent HTML/CSS/JS for OBS Browser Source ('both', 'fa', or 'en')."""
+def _build_overlay_html(mode: str, colors: OverlayColors | None = None) -> str:
+    """Return self-contained HTML/CSS/JS live subtitle overlay ('both', 'fa', or 'en')."""
     show_en = mode in ("both", "en")
     show_fa = mode in ("both", "fa")
+    palette = colors if colors is not None else OverlayColors()
+
+    card_shadow = "none" if is_transparent_color(palette.card_bg) else "0 8px 28px rgba(0, 0, 0, 0.45)"
+    text_shadow = "none" if is_transparent_color(palette.shadow_color) else f"0 2px 6px {palette.shadow_color}"
+    fa_default_color = DEFAULT_SUBTITLE_FA_DUAL_COLOR if show_en else DEFAULT_SUBTITLE_FA_SOLO_COLOR
+    fa_color_line = f"\n    --fa-color: {palette.fa_color};" if palette.fa_color else ""
 
     en_block = (
         '<div id="en-box" class="en-viewport" dir="ltr"><div id="en-track" class="en-track"></div></div>'
@@ -42,6 +56,17 @@ def _build_overlay_html(mode: str) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Live Captions ({mode})</title>
 <style>
+  :root {{
+    --page-bg: {palette.page_bg};
+    --card-bg: {palette.card_bg};
+    --card-border: {palette.card_border};
+    --card-shadow: {card_shadow};
+    --en-color: {palette.en_color};
+    --en-interim-color: {palette.en_interim_color};
+    --en-active-color: {palette.en_active_color};
+    --fa-default-color: {fa_default_color};{fa_color_line}
+    --text-shadow: {text_shadow};
+  }}
   * {{
     box-sizing: border-box;
   }}
@@ -50,7 +75,7 @@ def _build_overlay_html(mode: str) -> str:
     padding: 0;
     width: 100%;
     height: 100%;
-    background: transparent;
+    background: var(--page-bg);
     overflow: hidden;
   }}
   .stage {{
@@ -66,9 +91,9 @@ def _build_overlay_html(mode: str) -> str:
     min-width: 260px;
     padding: 14px 26px;
     border-radius: 14px;
-    background: rgba(12, 15, 22, 0.85);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    box-shadow: var(--card-shadow);
     opacity: 0;
     transform: translateY(8px);
     transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -96,7 +121,7 @@ def _build_overlay_html(mode: str) -> str:
     font-size: 28px;
     font-weight: 600;
     line-height: 1.38;
-    color: #f4f7fc;
+    color: var(--en-color);
     text-align: center;
     unicode-bidi: plaintext;
     text-wrap: pretty;
@@ -105,9 +130,9 @@ def _build_overlay_html(mode: str) -> str:
   .en-word {{
     display: inline-block;
     margin-right: 0.27em;
-    color: #f4f7fc;
+    color: var(--en-color);
     opacity: 1;
-    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85);
+    text-shadow: var(--text-shadow);
     transition: color 360ms ease, opacity 160ms ease;
     will-change: opacity, transform;
   }}
@@ -116,11 +141,11 @@ def _build_overlay_html(mode: str) -> str:
   }}
   .en-provisional {{
     opacity: 0.70;
-    color: #cbd5e1;
+    color: var(--en-interim-color);
     font-weight: 500;
   }}
   .en-word-active {{
-    color: #93c5fd;
+    color: var(--en-active-color);
   }}
   .en-word-soft {{
     animation: enSoftFade 130ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -154,13 +179,13 @@ def _build_overlay_html(mode: str) -> str:
     font-size: 32px;
     font-weight: 600;
     line-height: 1.5;
-    color: {"#ffe48f" if show_en else "#ffffff"};
+    color: var(--fa-color, var(--fa-default-color));
     text-align: center;
     direction: rtl;
     unicode-bidi: plaintext;
     white-space: pre-wrap;
     word-break: break-word;
-    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85);
+    text-shadow: var(--text-shadow);
     will-change: transform, opacity;
   }}
   .fa-seg.old {{
@@ -183,6 +208,99 @@ def _build_overlay_html(mode: str) -> str:
     const STYLE_OVERRIDE = VALID_STYLES.has(params.get("style")) ? params.get("style") : null;
     const rawLines = parseInt(params.get("lines") || "0", 10);
     const LINES_OVERRIDE = (rawLines >= 1 && rawLines <= 6) ? rawLines : 0;
+
+    function normalizeCssColor(raw) {{
+      if (typeof raw !== "string") return null;
+      let val = raw.trim();
+      if (!val) return null;
+      if (val.toLowerCase() === "none") val = "transparent";
+      if (/[;{{}}<>"'\\\\\\r\\n]/.test(val)) return null;
+      if (typeof CSS !== "undefined" && CSS.supports && CSS.supports("color", val)) {{
+        return val;
+      }}
+      if (/^(?:[0-9a-fA-F]{{3}}|[0-9a-fA-F]{{4}}|[0-9a-fA-F]{{6}}|[0-9a-fA-F]{{8}})$/.test(val)) {{
+        const withHash = "#" + val;
+        if (typeof CSS === "undefined" || !CSS.supports || CSS.supports("color", withHash)) {{
+          return withHash;
+        }}
+      }}
+      if (typeof CSS === "undefined" || !CSS.supports) {{
+        return val;
+      }}
+      return null;
+    }}
+
+    function isTransparentCssColor(val) {{
+      if (!val) return false;
+      const lower = val.trim().toLowerCase();
+      if (lower === "transparent") return true;
+      if (/^#[0-9a-f]{{4}}$/.test(lower) && lower[4] === "0") return true;
+      if (/^#[0-9a-f]{{8}}$/.test(lower) && lower.slice(7) === "00") return true;
+      const alphaMatch = lower.match(/(?:rgba|hsla)\\([^)]*[,/]\\s*([0-9.]+%?)\\s*\\)$/);
+      if (alphaMatch) {{
+        const n = parseFloat(alphaMatch[1]);
+        if (!Number.isNaN(n) && n === 0) return true;
+      }}
+      return false;
+    }}
+
+    const COLOR_OVERRIDES = {{
+      page_bg: normalizeCssColor(params.get("page_bg") || params.get("bg")),
+      card_bg: normalizeCssColor(params.get("card_bg")),
+      card_border: normalizeCssColor(params.get("card_border")),
+      en_color: normalizeCssColor(params.get("en_color")),
+      en_interim_color: normalizeCssColor(params.get("en_interim_color")),
+      en_active_color: normalizeCssColor(params.get("en_active_color")),
+      fa_color: normalizeCssColor(params.get("fa_color")),
+      shadow_color: normalizeCssColor(params.get("shadow_color")),
+    }};
+
+    function applyColors(serverColors) {{
+      const rootStyle = document.documentElement.style;
+      const src = (serverColors && typeof serverColors === "object") ? serverColors : {{}};
+      const pick = (key) => COLOR_OVERRIDES[key] || normalizeCssColor(src[key]);
+
+      const pageBg = pick("page_bg");
+      if (pageBg) rootStyle.setProperty("--page-bg", pageBg);
+
+      const cardBg = pick("card_bg");
+      if (cardBg) {{
+        rootStyle.setProperty("--card-bg", cardBg);
+        rootStyle.setProperty(
+          "--card-shadow",
+          isTransparentCssColor(cardBg) ? "none" : "0 8px 28px rgba(0, 0, 0, 0.45)"
+        );
+      }}
+
+      const cardBorder = pick("card_border");
+      if (cardBorder) rootStyle.setProperty("--card-border", cardBorder);
+
+      const enColor = pick("en_color");
+      if (enColor) rootStyle.setProperty("--en-color", enColor);
+
+      const enInterim = pick("en_interim_color");
+      if (enInterim) rootStyle.setProperty("--en-interim-color", enInterim);
+
+      const enActive = pick("en_active_color");
+      if (enActive) rootStyle.setProperty("--en-active-color", enActive);
+
+      const faColor = pick("fa_color");
+      if (faColor) {{
+        rootStyle.setProperty("--fa-color", faColor);
+      }} else {{
+        rootStyle.removeProperty("--fa-color");
+      }}
+
+      const shadowColor = pick("shadow_color");
+      if (shadowColor) {{
+        rootStyle.setProperty(
+          "--text-shadow",
+          isTransparentCssColor(shadowColor) ? "none" : `0 2px 6px ${{shadowColor}}`
+        );
+      }}
+    }}
+
+    applyColors(null);
 
     const card = document.getElementById("card");
     const enBox = document.getElementById("en-box");
@@ -431,6 +549,9 @@ def _build_overlay_html(mode: str) -> str:
 
     function render(state) {{
       if (!state) return;
+      if (state.colors) {{
+        applyColors(state.colors);
+      }}
       const hasEn = renderEnglishWords(state);
       const fa = state.persian || "";
       const flow = state.translate_flow || "stream";
@@ -493,7 +614,7 @@ def _build_overlay_html(mode: str) -> str:
       }};
     }}
 
-    // Recover automatically if OBS unhides the Browser Source or an SSE TCP socket stalls.
+    // Recover automatically if the overlay tab/view becomes visible again or an SSE TCP socket stalls.
     document.addEventListener("visibilitychange", () => {{
       if (!document.hidden) {{
         syncState();
@@ -524,9 +645,15 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class BrowserOverlayServer:
-    """Serves live caption overlays and SSE updates to OBS Browser Sources."""
+    """Serves live HTML subtitle overlays and SSE updates to any browser or broadcast tool."""
 
-    def __init__(self, host: str = DEFAULT_BROWSER_HOST, port: int = DEFAULT_BROWSER_PORT) -> None:
+    def __init__(
+        self,
+        host: str = DEFAULT_BROWSER_HOST,
+        port: int = DEFAULT_BROWSER_PORT,
+        *,
+        colors: OverlayColors | None = None,
+    ) -> None:
         self.host = host
         self._requested_port = port
         self._port = port
@@ -539,6 +666,7 @@ class BrowserOverlayServer:
         self._english_utterance_words: tuple[dict[str, Any], ...] = ()
         self._english_style: str = DEFAULT_ENGLISH_STYLE
         self._english_max_lines: int = DEFAULT_ENGLISH_MAX_LINES
+        self._colors: OverlayColors = colors if colors is not None else OverlayColors()
         self._persian = ""
         self._persian_segments: tuple[dict[str, Any], ...] = ()
         self._translate_flow = "stream"
@@ -562,6 +690,11 @@ class BrowserOverlayServer:
     def is_running(self) -> bool:
         return self._server is not None
 
+    @property
+    def colors(self) -> OverlayColors:
+        with self._lock:
+            return self._colors
+
     def _snapshot_dict_locked(self) -> dict[str, Any]:
         return {
             "english": self._english,
@@ -571,6 +704,7 @@ class BrowserOverlayServer:
             "english_utterance_words": list(self._english_utterance_words),
             "english_style": self._english_style,
             "english_max_lines": self._english_max_lines,
+            "colors": self._colors.to_dict(),
             "persian": self._persian,
             "persian_segments": list(self._persian_segments),
             "translate_flow": self._translate_flow,
@@ -581,6 +715,18 @@ class BrowserOverlayServer:
     def snapshot_json(self) -> str:
         with self._lock:
             return json.dumps(self._snapshot_dict_locked(), ensure_ascii=False)
+
+    def set_colors(self, colors: OverlayColors) -> None:
+        """Update overlay colors and push them immediately to all connected SSE clients."""
+        with self._lock:
+            if colors == self._colors:
+                return
+            self._colors = colors
+            self._revision += 1
+            payload = json.dumps(self._snapshot_dict_locked(), ensure_ascii=False)
+            clients = list(self._clients)
+        for q in clients:
+            q.put(payload)
 
     def publish(
         self,
@@ -596,6 +742,7 @@ class BrowserOverlayServer:
         english_utterance_words: Sequence[tuple[int, str] | dict[str, Any]] | None = None,
         english_style: str = DEFAULT_ENGLISH_STYLE,
         english_max_lines: int = DEFAULT_ENGLISH_MAX_LINES,
+        colors: OverlayColors | None = None,
     ) -> None:
         if persian_segments is None:
             seg_tuple: tuple[dict[str, Any], ...] = (
@@ -634,6 +781,7 @@ class BrowserOverlayServer:
         lines_norm = max(1, int(english_max_lines))
 
         with self._lock:
+            next_colors = colors if colors is not None else self._colors
             if (
                 english == self._english
                 and en_words_tuple == self._english_words
@@ -642,6 +790,7 @@ class BrowserOverlayServer:
                 and en_utt_tuple == self._english_utterance_words
                 and style_norm == self._english_style
                 and lines_norm == self._english_max_lines
+                and next_colors == self._colors
                 and persian == self._persian
                 and seg_tuple == self._persian_segments
                 and translate_flow == self._translate_flow
@@ -655,6 +804,7 @@ class BrowserOverlayServer:
             self._english_utterance_words = en_utt_tuple
             self._english_style = style_norm
             self._english_max_lines = lines_norm
+            self._colors = next_colors
             self._persian = persian
             self._persian_segments = seg_tuple
             self._translate_flow = translate_flow
@@ -699,13 +849,25 @@ class BrowserOverlayServer:
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
                 if path in ("/", "/both"):
-                    self._send_bytes(200, "text/html; charset=utf-8", _build_overlay_html("both").encode("utf-8"))
+                    self._send_bytes(
+                        200,
+                        "text/html; charset=utf-8",
+                        _build_overlay_html("both", colors=overlay.colors).encode("utf-8"),
+                    )
                     return
                 if path == "/fa":
-                    self._send_bytes(200, "text/html; charset=utf-8", _build_overlay_html("fa").encode("utf-8"))
+                    self._send_bytes(
+                        200,
+                        "text/html; charset=utf-8",
+                        _build_overlay_html("fa", colors=overlay.colors).encode("utf-8"),
+                    )
                     return
                 if path == "/en":
-                    self._send_bytes(200, "text/html; charset=utf-8", _build_overlay_html("en").encode("utf-8"))
+                    self._send_bytes(
+                        200,
+                        "text/html; charset=utf-8",
+                        _build_overlay_html("en", colors=overlay.colors).encode("utf-8"),
+                    )
                     return
                 if path == "/state":
                     self._send_bytes(200, "application/json; charset=utf-8", overlay.snapshot_json().encode("utf-8"))
@@ -747,7 +909,7 @@ class BrowserOverlayServer:
         self._thread = threading.Thread(target=self._server.serve_forever, name="browser-overlay", daemon=True)
         self._thread.start()
         logger.info(
-            "OBS Browser Source overlay listening at %s/ (dual), %s/en (English), and %s/fa (Persian RTL)",
+            "HTML subtitle overlay listening at %s/ (dual), %s/en (English), and %s/fa (Persian RTL)",
             self.base_url,
             self.base_url,
             self.base_url,

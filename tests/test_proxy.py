@@ -463,7 +463,8 @@ def test_deepgram_connector_routes_through_http_and_socks5_and_ignores_env(monke
 
 
 def test_cli_check_and_gui_config_with_selective_proxies(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "obs_secret")
+    monkeypatch.delenv("OBS_LEGACY_SUPPORT", raising=False)
+    monkeypatch.delenv("OBS_WEBSOCKET_PASSWORD", raising=False)
 
     class FakeSD:
         def query_devices(self):
@@ -499,7 +500,6 @@ def test_cli_check_and_gui_config_with_selective_proxies(monkeypatch, tmp_path: 
             "deepgram",
         ],
         sd_module=FakeSD(),
-        obs_transport_factory=lambda h, p, pwd: FakeOBS(),
         stdout=out,
         stderr=err,
         dotenv_path=None,
@@ -510,7 +510,9 @@ def test_cli_check_and_gui_config_with_selective_proxies(monkeypatch, tmp_path: 
     assert "API proxy routing (Deepgram=socks5://alice:[REDACTED]@127.0.0.1:1080, OpenRouter=direct)" in text
     assert "topsecret_pw" not in text
 
-    # Bad proxy fails preflight before opening OBS.
+    # Bad proxy fails preflight before opening OBS (even with OBS_LEGACY_SUPPORT=true).
+    monkeypatch.setenv("OBS_LEGACY_SUPPORT", "true")
+    monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "obs_secret")
     obs_called = {"count": 0}
 
     def fail_obs(h, p, pwd):
@@ -561,7 +563,7 @@ def test_cli_check_and_gui_config_with_selective_proxies(monkeypatch, tmp_path: 
     assert resolved["deepgram"] is None
     assert resolved["openrouter"] is not None and resolved["openrouter"].url == "http://127.0.0.1:7890"
 
-    # Also test run_preflight resolves per-API overrides.
+    # Also test run_preflight resolves per-API overrides (without requiring OBS by default).
     dotenv = tmp_path / ".env"
     dotenv.write_text("DEEPGRAM_PROXY=socks5://127.0.0.1:1080\nOPENROUTER_PROXY=http://127.0.0.1:7890\n", encoding="utf-8")
     preflight = run_preflight(
@@ -572,10 +574,9 @@ def test_cli_check_and_gui_config_with_selective_proxies(monkeypatch, tmp_path: 
         ),
         require_deepgram=False,
         sd_module=FakeSD(),
-        obs_transport_factory=lambda h, p, pwd: FakeOBS(),
+        obs_transport_factory=fail_obs,
     )
-    try:
-        assert preflight.deepgram_proxy is not None and preflight.deepgram_proxy.scheme == "socks5"
-        assert preflight.openrouter_proxy is not None and preflight.openrouter_proxy.scheme == "http"
-    finally:
-        preflight.obs_transport.close()
+    assert preflight.obs_transport is None
+    assert obs_called["count"] == 0
+    assert preflight.deepgram_proxy is not None and preflight.deepgram_proxy.scheme == "socks5"
+    assert preflight.openrouter_proxy is not None and preflight.openrouter_proxy.scheme == "http"

@@ -1,4 +1,4 @@
-"""Offline tests for the local OBS Browser Source HTTP + SSE overlay server."""
+"""Offline tests for the local HTML subtitle HTTP + SSE overlay server and color customization."""
 
 from __future__ import annotations
 
@@ -7,8 +7,21 @@ import threading
 import time
 
 import httpx
+import pytest
 
-from captioner.browser_overlay import BrowserOverlayServer
+from captioner.browser_overlay import BrowserOverlayServer, _build_overlay_html
+from captioner.config import (
+    ConfigError,
+    OVERLAY_COLOR_PRESETS,
+    OverlayColors,
+    apply_hex_preserving_alpha,
+    css_color_to_tk_hex,
+    is_transparent_color,
+    load_overlay_colors_from_env,
+    match_overlay_color_preset,
+    resolve_overlay_colors,
+    validate_css_color,
+)
 
 
 def test_browser_overlay_serves_html_state_and_live_sse() -> None:
@@ -22,12 +35,17 @@ def test_browser_overlay_serves_html_state_and_live_sse() -> None:
             assert "Vazirmatn" in r_both.text
             assert 'id="en-box"' in r_both.text
             assert 'id="fa-box"' in r_both.text
+            assert "--fa-default-color: #ffe48f;" in r_both.text
+            assert "--fa-color:" not in r_both.text
+            assert "COLOR_OVERRIDES" in r_both.text
+            assert "applyColors" in r_both.text
 
             r_fa = client.get(f"{base}/fa")
             assert r_fa.status_code == 200
             assert 'dir="rtl"' in r_fa.text
             assert "renderPersianSegments" in r_fa.text
             assert 'id="en-box"' not in r_fa.text
+            assert "--fa-default-color: #ffffff;" in r_fa.text
 
             r_en = client.get(f"{base}/en")
             assert r_en.status_code == 200
@@ -40,8 +58,10 @@ def test_browser_overlay_serves_html_state_and_live_sse() -> None:
 
             r_state = client.get(f"{base}/state")
             assert r_state.status_code == 200
-            assert r_state.json()["english"] == ""
-            assert r_state.json()["english_style"] == "combined"
+            state_json = r_state.json()
+            assert state_json["english"] == ""
+            assert state_json["english_style"] == "combined"
+            assert state_json["colors"] == OverlayColors().to_dict()
 
         # Verify SSE pushes live updates immediately.
         received: list[dict] = []
@@ -97,5 +117,143 @@ def test_browser_overlay_serves_html_state_and_live_sse() -> None:
             {"id": 2, "text": "خوش آمدید."},
         ]
         assert received[-1]["translate_enabled"] is True
+        assert received[-1]["colors"] == OverlayColors().to_dict()
+    finally:
+        server.stop()
+
+
+def test_overlay_colors_validation_presets_and_tk_helpers(monkeypatch) -> None:
+    assert validate_css_color("#ABC") == "#abc"
+    assert validate_css_color("#112233") == "#112233"
+    assert validate_css_color("#11223380") == "#11223380"
+    assert validate_css_color("rgba(12, 15, 22, 0.85)") == "rgba(12, 15, 22, 0.85)"
+    assert validate_css_color("rgb(255 128 0 / 50%)") == "rgb(255 128 0 / 50%)"
+    assert validate_css_color("hsl(210, 50%, 40%)") == "hsl(210, 50%, 40%)"
+    assert validate_css_color("hsla(120deg 100% 50% / 0.7)") == "hsla(120deg 100% 50% / 0.7)"
+    assert validate_css_color("Gold") == "gold"
+    assert validate_css_color("transparent") == "transparent"
+    assert validate_css_color("none") == "transparent"
+
+    for bad in (
+        "",
+        "   ",
+        "notacolor",
+        "ff0000",
+        "#12345",
+        "rgb(256, 0, 0)",
+        "rgba(0, 0, 0, 1.5)",
+        "hsl(120, 105%, 50%)",
+        "#fff; body{background:red}",
+        "<script>alert(1)</script>",
+    ):
+        with pytest.raises(ConfigError):
+            validate_css_color(bad)
+
+    assert is_transparent_color("transparent") is True
+    assert is_transparent_color("none") is True
+    assert is_transparent_color("#0000") is True
+    assert is_transparent_color("#12345600") is True
+    assert is_transparent_color("rgba(10, 20, 30, 0)") is True
+    assert is_transparent_color("rgba(10, 20, 30, 0.0)") is True
+    assert is_transparent_color("rgba(10, 20, 30, 0%)") is True
+    assert is_transparent_color("rgba(10, 20, 30, 0.5)") is False
+    assert is_transparent_color("#ffffff") is False
+
+    assert css_color_to_tk_hex("#f0a") == "#ff00aa"
+    assert css_color_to_tk_hex("rgba(12, 15, 22, 0.85)") == "#0c0f16"
+    assert css_color_to_tk_hex("hsl(120, 100%, 50%)") == "#00ff00"
+    assert css_color_to_tk_hex("gold") == "#ffd700"
+    assert css_color_to_tk_hex("transparent", fallback="#111111") == "#111111"
+
+    assert apply_hex_preserving_alpha("#ff0000", "rgba(12, 15, 22, 0.85)") == "rgba(255, 0, 0, 0.85)"
+    assert apply_hex_preserving_alpha("#00FF00", "#112233") == "#00ff00"
+    assert apply_hex_preserving_alpha("#00FF00", "transparent") == "#00ff00"
+
+    light = resolve_overlay_colors(preset="light")
+    assert light == OVERLAY_COLOR_PRESETS["light"]
+    assert match_overlay_color_preset(light) == "light"
+
+    custom = resolve_overlay_colors(preset="light", en_color="#112233", fa_color="auto")
+    assert custom.en_color == "#112233"
+    assert custom.card_bg == light.card_bg
+    assert custom.fa_color is None
+    assert match_overlay_color_preset(custom) == "custom"
+
+    with pytest.raises(ConfigError, match="preset"):
+        resolve_overlay_colors(preset="neon-invalid")
+
+    monkeypatch.setenv("SUBTITLE_PRESET", "chroma-green")
+    monkeypatch.setenv("SUBTITLE_EN_COLOR", "#00ffee")
+    monkeypatch.setenv("SUBTITLE_FA_COLOR", "#ffaa00")
+    env_colors = load_overlay_colors_from_env()
+    assert env_colors.page_bg == "#00b140"
+    assert env_colors.en_color == "#00ffee"
+    assert env_colors.fa_color == "#ffaa00"
+
+
+def test_browser_overlay_custom_colors_html_and_live_sse_updates() -> None:
+    initial_colors = OverlayColors(
+        page_bg="#00b140",
+        card_bg="transparent",
+        card_border="transparent",
+        en_color="#ffffff",
+        en_interim_color="#e2e8f0",
+        en_active_color="#fde047",
+        fa_color="#00ffcc",
+        shadow_color="transparent",
+    )
+    html_both = _build_overlay_html("both", colors=initial_colors)
+    assert "--page-bg: #00b140;" in html_both
+    assert "--card-bg: transparent;" in html_both
+    assert "--card-shadow: none;" in html_both
+    assert "--en-color: #ffffff;" in html_both
+    assert "--en-interim-color: #e2e8f0;" in html_both
+    assert "--en-active-color: #fde047;" in html_both
+    assert "--fa-color: #00ffcc;" in html_both
+    assert "--text-shadow: none;" in html_both
+
+    server = BrowserOverlayServer(host="127.0.0.1", port=0, colors=initial_colors)
+    server.start()
+    try:
+        base = server.base_url
+        with httpx.Client(timeout=3.0) as client:
+            r_html = client.get(f"{base}/")
+            assert "--page-bg: #00b140;" in r_html.text
+            assert "--fa-color: #00ffcc;" in r_html.text
+
+            r_state = client.get(f"{base}/state")
+            assert r_state.json()["colors"] == initial_colors.to_dict()
+
+        # Subscribe to SSE and update colors live via set_colors().
+        received: list[dict] = []
+        stream_ready = threading.Event()
+
+        def read_sse() -> None:
+            with httpx.Client(timeout=5.0) as client:
+                with client.stream("GET", f"{base}/events") as resp:
+                    stream_ready.set()
+                    for line in resp.iter_lines():
+                        if line.startswith("data: "):
+                            received.append(json.loads(line[6:]))
+                            if len(received) >= 2:
+                                break
+
+        t = threading.Thread(target=read_sse, daemon=True)
+        t.start()
+        assert stream_ready.wait(timeout=2.0)
+        time.sleep(0.05)
+
+        updated_colors = OVERLAY_COLOR_PRESETS["light"]
+        server.set_colors(updated_colors)
+        t.join(timeout=2.0)
+
+        assert len(received) >= 2
+        assert received[0]["colors"] == initial_colors.to_dict()
+        assert received[-1]["colors"] == updated_colors.to_dict()
+
+        with httpx.Client(timeout=3.0) as client:
+            r_html2 = client.get(f"{base}/fa")
+            assert f"--card-bg: {updated_colors.card_bg};" in r_html2.text
+            assert f"--fa-color: {updated_colors.fa_color};" in r_html2.text
     finally:
         server.stop()
