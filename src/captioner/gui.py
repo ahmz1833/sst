@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import queue
@@ -43,6 +44,8 @@ from captioner.config import (
     DEFAULT_SUBTITLE_EN_ALIGN,
     DEFAULT_SUBTITLE_EN_COLOR,
     DEFAULT_SUBTITLE_EN_DIR,
+    DEFAULT_SUBTITLE_EN_FONT_SIZE,
+    DEFAULT_SUBTITLE_EN_GUESS_FONT_SIZE,
     DEFAULT_SUBTITLE_EN_INTERIM_COLOR,
     DEFAULT_SUBTITLE_FA_ALIGN,
     DEFAULT_SUBTITLE_FA_DIR,
@@ -225,6 +228,51 @@ def credential_status_summary() -> dict[str, bool]:
     }
 
 
+def default_gui_settings_path() -> Path:
+    """Return the local JSON path for persisted GUI settings."""
+    override = os.environ.get("CAPTIONER_SETTINGS_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA", str(Path.home())))
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return base / "captioner" / "gui_settings.json"
+
+
+def load_gui_settings(path: Path | None = None) -> dict[str, Any]:
+    """Load persisted local GUI settings if present; return empty dict on missing/corrupt file."""
+    target = path if path is not None else default_gui_settings_path()
+    if not target.is_file():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("Ignoring unreadable GUI settings file %s: %s", target, exc)
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_gui_settings(data: dict[str, Any], path: Path | None = None) -> bool:
+    """Persist non-secret GUI configuration locally as JSON."""
+    target = path if path is not None else default_gui_settings_path()
+    sanitized = dict(data)
+    # Never persist proxy URLs containing embedded credentials.
+    for proxy_key in ("proxy", "deepgram_proxy", "openrouter_proxy"):
+        raw_url = str(sanitized.get(proxy_key, "") or "").strip()
+        if raw_url and extract_proxy_secrets((raw_url,)):
+            sanitized[proxy_key] = ""
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(target.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp_path.replace(target)
+        return True
+    except OSError as exc:
+        logger.warning("Unable to save GUI settings to %s: %s", target, exc)
+        return False
+
+
 def build_config_from_fields(
     *,
     device_choice: str,
@@ -257,6 +305,8 @@ def build_config_from_fields(
     subtitle_fa_align: str = DEFAULT_SUBTITLE_FA_ALIGN,
     subtitle_fa_dir: str = DEFAULT_SUBTITLE_FA_DIR,
     subtitle_box_align: str = DEFAULT_SUBTITLE_BOX_ALIGN,
+    subtitle_en_font_size_raw: str = str(DEFAULT_SUBTITLE_EN_FONT_SIZE),
+    subtitle_en_guess_font_size_raw: str = str(DEFAULT_SUBTITLE_EN_GUESS_FONT_SIZE),
     obs_legacy_support: bool = DEFAULT_OBS_LEGACY_SUPPORT,
     proxy_raw: str = "",
     proxy_deepgram: bool = True,
@@ -346,12 +396,23 @@ def build_config_from_fields(
         fa_color=subtitle_fa_color if subtitle_fa_color.strip() else None,
         shadow_color=subtitle_shadow_color,
     )
+    try:
+        en_font_size = int(subtitle_en_font_size_raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"Text font size must be an integer (got '{subtitle_en_font_size_raw}').") from exc
+    try:
+        en_guess_font_size = int(subtitle_en_guess_font_size_raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"Guess font size must be an integer (got '{subtitle_en_guess_font_size_raw}').") from exc
+
     subtitle_layout = OverlayLayout(
         en_align=subtitle_en_align,
         en_dir=subtitle_en_dir,
         fa_align=subtitle_fa_align,
         fa_dir=subtitle_fa_dir,
         box_align=subtitle_box_align,
+        en_font_size=en_font_size,
+        en_guess_font_size=en_guess_font_size,
     )
 
     proxy = normalize_proxy_url(proxy_raw)
@@ -429,12 +490,15 @@ class CaptionerApp:
         obs_transport_factory: Callable[[str, int, str], OBSTransport] | None = None,
         deepgram_connector_factory: Callable[[str], DeepgramConnector] | None = None,
         translator_factory: Callable[[str, CaptionerConfig], TextTranslator] | None = None,
+        settings_path: Path | None = None,
     ) -> None:
         self.root = root
         self._sd_module = sd_module
         self._obs_transport_factory = obs_transport_factory
         self._deepgram_connector_factory = deepgram_connector_factory
         self._translator_factory = translator_factory
+        self._settings_path = settings_path if settings_path is not None else default_gui_settings_path()
+        self._persist_on_close = (initial_config is None) or (settings_path is not None)
 
         self._log_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
         self._ui_queue: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
@@ -455,13 +519,52 @@ class CaptionerApp:
         logging.getLogger().addHandler(self._gui_log_handler)
 
         cfg = initial_config
+        saved = load_gui_settings(self._settings_path) if cfg is None else {}
         self._obs_legacy_support: bool = (
             bool(cfg.obs_legacy_support)
             if cfg is not None
             else parse_env_bool("OBS_LEGACY_SUPPORT", default=DEFAULT_OBS_LEGACY_SUPPORT)
         )
-        init_colors = cfg.subtitle_colors if cfg is not None else load_overlay_colors_from_env()
-        init_layout = cfg.subtitle_layout if cfg is not None else load_overlay_layout_from_env()
+        if cfg is not None:
+            init_colors = cfg.subtitle_colors
+            init_layout = cfg.subtitle_layout
+        else:
+            env_colors = load_overlay_colors_from_env()
+            env_layout = load_overlay_layout_from_env()
+            saved_colors = saved.get("subtitle_colors")
+            if isinstance(saved_colors, dict):
+                try:
+                    init_colors = OverlayColors(
+                        page_bg=str(saved_colors.get("page_bg", env_colors.page_bg)),
+                        card_bg=str(saved_colors.get("card_bg", env_colors.card_bg)),
+                        card_border=str(saved_colors.get("card_border", env_colors.card_border)),
+                        en_color=str(saved_colors.get("en_color", env_colors.en_color)),
+                        en_interim_color=str(saved_colors.get("en_interim_color", env_colors.en_interim_color)),
+                        en_active_color=str(saved_colors.get("en_active_color", env_colors.en_active_color)),
+                        fa_color=saved_colors.get("fa_color", env_colors.fa_color),
+                        shadow_color=str(saved_colors.get("shadow_color", env_colors.shadow_color)),
+                    )
+                except ConfigError:
+                    init_colors = env_colors
+            else:
+                init_colors = env_colors
+
+            saved_layout = saved.get("subtitle_layout")
+            if isinstance(saved_layout, dict):
+                try:
+                    init_layout = OverlayLayout(
+                        en_align=str(saved_layout.get("en_align", env_layout.en_align)),
+                        en_dir=str(saved_layout.get("en_dir", env_layout.en_dir)),
+                        fa_align=str(saved_layout.get("fa_align", env_layout.fa_align)),
+                        fa_dir=str(saved_layout.get("fa_dir", env_layout.fa_dir)),
+                        box_align=str(saved_layout.get("box_align", env_layout.box_align)),
+                        en_font_size=int(saved_layout.get("en_font_size", env_layout.en_font_size)),
+                        en_guess_font_size=int(saved_layout.get("en_guess_font_size", env_layout.en_guess_font_size)),
+                    )
+                except ConfigError:
+                    init_layout = env_layout
+            else:
+                init_layout = env_layout
         self._browser_port: int | None = cfg.browser_port if cfg is not None else DEFAULT_BROWSER_PORT
         self._gui_browser_overlay: BrowserOverlayServer | None = None
         if self._browser_port is not None:
@@ -476,9 +579,17 @@ class CaptionerApp:
                 overlay.publish(
                     "",
                     "",
-                    translate_enabled=bool(cfg.translate) if cfg is not None else False,
-                    english_style=cfg.browser_en_style if cfg is not None else os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE),
-                    english_max_lines=cfg.browser_en_lines if cfg is not None else DEFAULT_BROWSER_EN_LINES,
+                    translate_enabled=bool(cfg.translate) if cfg is not None else bool(saved.get("translate", False)),
+                    english_style=(
+                        cfg.browser_en_style
+                        if cfg is not None
+                        else str(saved.get("browser_en_style") or os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE))
+                    ),
+                    english_max_lines=(
+                        cfg.browser_en_lines
+                        if cfg is not None
+                        else int(saved.get("browser_en_lines") or os.environ.get("BROWSER_EN_LINES", DEFAULT_BROWSER_EN_LINES))
+                    ),
                     colors=init_colors,
                     layout=init_layout,
                 )
@@ -493,18 +604,38 @@ class CaptionerApp:
                 )
 
         self.var_device = tk.StringVar(value="")
-        self.var_keyterms = tk.StringVar(value=initial_keyterms_file)
-        self.var_obs_host = tk.StringVar(value=cfg.obs_host if cfg else os.environ.get("OBS_WEBSOCKET_HOST", DEFAULT_OBS_HOST))
-        self.var_obs_port = tk.StringVar(value=str(cfg.obs_port if cfg else os.environ.get("OBS_WEBSOCKET_PORT", DEFAULT_OBS_PORT)))
-        self.var_obs_source = tk.StringVar(value=cfg.obs_source if cfg else os.environ.get("OBS_CAPTION_SOURCE", DEFAULT_OBS_SOURCE))
-        self.var_line_width = tk.StringVar(value=str(cfg.line_width if cfg else DEFAULT_LINE_WIDTH))
-        self.var_hold = tk.StringVar(value=str(cfg.hold_seconds if cfg else DEFAULT_HOLD_SECONDS))
-        self.var_final_only = tk.BooleanVar(value=cfg.final_only if cfg else False)
+        self.var_keyterms = tk.StringVar(value=initial_keyterms_file or str(saved.get("keyterms_file", "")))
+        self.var_obs_host = tk.StringVar(
+            value=cfg.obs_host if cfg else str(saved.get("obs_host") or os.environ.get("OBS_WEBSOCKET_HOST", DEFAULT_OBS_HOST))
+        )
+        self.var_obs_port = tk.StringVar(
+            value=str(cfg.obs_port if cfg else (saved.get("obs_port") or os.environ.get("OBS_WEBSOCKET_PORT", DEFAULT_OBS_PORT)))
+        )
+        self.var_obs_source = tk.StringVar(
+            value=cfg.obs_source if cfg else str(saved.get("obs_source") or os.environ.get("OBS_CAPTION_SOURCE", DEFAULT_OBS_SOURCE))
+        )
+        self.var_line_width = tk.StringVar(
+            value=str(cfg.line_width if cfg else saved.get("line_width", DEFAULT_LINE_WIDTH))
+        )
+        self.var_hold = tk.StringVar(
+            value=str(cfg.hold_seconds if cfg else saved.get("hold_seconds", DEFAULT_HOLD_SECONDS))
+        )
+        self.var_final_only = tk.BooleanVar(
+            value=cfg.final_only if cfg else bool(saved.get("final_only", False))
+        )
         self.var_en_style = tk.StringVar(
-            value=cfg.browser_en_style if cfg else os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE)
+            value=(
+                cfg.browser_en_style
+                if cfg
+                else str(saved.get("browser_en_style") or os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE))
+            )
         )
         self.var_en_lines = tk.StringVar(
-            value=str(cfg.browser_en_lines if cfg else os.environ.get("BROWSER_EN_LINES", DEFAULT_BROWSER_EN_LINES))
+            value=str(
+                cfg.browser_en_lines
+                if cfg
+                else (saved.get("browser_en_lines") or os.environ.get("BROWSER_EN_LINES", DEFAULT_BROWSER_EN_LINES))
+            )
         )
 
         self.var_color_preset = tk.StringVar(value=match_overlay_color_preset(init_colors))
@@ -521,22 +652,40 @@ class CaptionerApp:
         self.var_fa_align = tk.StringVar(value=init_layout.fa_align)
         self.var_fa_dir = tk.StringVar(value=init_layout.fa_dir)
         self.var_box_align = tk.StringVar(value=init_layout.box_align)
+        self.var_en_font_size = tk.StringVar(value=str(init_layout.en_font_size))
+        self.var_en_guess_font_size = tk.StringVar(value=str(init_layout.en_guess_font_size))
         self._color_swatches: dict[str, tk.Button] = {}
         self.combo_mode: ttk.Combobox | None = None
         self.entry_fa_source: ttk.Entry | None = None
 
-        self.var_translate = tk.BooleanVar(value=cfg.translate if cfg else False)
+        self.var_translate = tk.BooleanVar(
+            value=cfg.translate if cfg else bool(saved.get("translate", False))
+        )
         self.var_translate_model = tk.StringVar(
-            value=cfg.translate_model if cfg else os.environ.get("OPENROUTER_MODEL", DEFAULT_TRANSLATE_MODEL)
+            value=(
+                cfg.translate_model
+                if cfg
+                else str(saved.get("translate_model") or os.environ.get("OPENROUTER_MODEL", DEFAULT_TRANSLATE_MODEL))
+            )
         )
-        self.var_translate_mode = tk.StringVar(value=cfg.translate_mode if cfg else DEFAULT_TRANSLATE_MODE)
+        self.var_translate_mode = tk.StringVar(
+            value=cfg.translate_mode if cfg else str(saved.get("translate_mode") or DEFAULT_TRANSLATE_MODE)
+        )
         self.var_translate_source = tk.StringVar(
-            value=cfg.translate_obs_source if cfg else os.environ.get("OBS_TRANSLATION_SOURCE", DEFAULT_TRANSLATE_OBS_SOURCE)
+            value=(
+                cfg.translate_obs_source
+                if cfg
+                else str(saved.get("translate_obs_source") or os.environ.get("OBS_TRANSLATION_SOURCE", DEFAULT_TRANSLATE_OBS_SOURCE))
+            )
         )
-        self.var_translate_width = tk.StringVar(value=str(cfg.translate_line_width if cfg else DEFAULT_TRANSLATE_LINE_WIDTH))
-        self.var_translate_flow = tk.StringVar(value=cfg.translate_flow if cfg else DEFAULT_TRANSLATE_FLOW)
+        self.var_translate_width = tk.StringVar(
+            value=str(cfg.translate_line_width if cfg else saved.get("translate_line_width", DEFAULT_TRANSLATE_LINE_WIDTH))
+        )
+        self.var_translate_flow = tk.StringVar(
+            value=cfg.translate_flow if cfg else str(saved.get("translate_flow") or DEFAULT_TRANSLATE_FLOW)
+        )
 
-        init_proxy = cfg.proxy if cfg is not None else os.environ.get("PROXY_URL", "").strip() or None
+        init_proxy = cfg.proxy if cfg is not None else (str(saved.get("proxy", "")).strip() or os.environ.get("PROXY_URL", "").strip() or None)
         if cfg is not None:
             init_proxy_apis = cfg.proxy_apis
         else:
@@ -545,19 +694,46 @@ class CaptionerApp:
                 init_proxy_apis = parse_proxy_apis(raw_env_apis or None)
             except ConfigError:
                 init_proxy_apis = ("deepgram", "openrouter")
-        init_dg_proxy = cfg.deepgram_proxy if cfg is not None else os.environ.get("DEEPGRAM_PROXY", "").strip() or None
-        init_or_proxy = cfg.openrouter_proxy if cfg is not None else os.environ.get("OPENROUTER_PROXY", "").strip() or None
+        init_dg_proxy = (
+            cfg.deepgram_proxy
+            if cfg is not None
+            else (str(saved.get("deepgram_proxy", "")).strip() or os.environ.get("DEEPGRAM_PROXY", "").strip() or None)
+        )
+        init_or_proxy = (
+            cfg.openrouter_proxy
+            if cfg is not None
+            else (str(saved.get("openrouter_proxy", "")).strip() or os.environ.get("OPENROUTER_PROXY", "").strip() or None)
+        )
 
         self.var_proxy = tk.StringVar(value=init_proxy or "")
-        self.var_proxy_deepgram = tk.BooleanVar(value=("deepgram" in init_proxy_apis) or bool(init_dg_proxy))
-        self.var_proxy_openrouter = tk.BooleanVar(value=("openrouter" in init_proxy_apis) or bool(init_or_proxy))
-        self.var_proxy_custom = tk.BooleanVar(value=bool(init_dg_proxy or init_or_proxy))
+        self.var_proxy_deepgram = tk.BooleanVar(
+            value=(
+                ("deepgram" in init_proxy_apis) or bool(init_dg_proxy)
+                if cfg is not None or "proxy_deepgram" not in saved
+                else bool(saved.get("proxy_deepgram"))
+            )
+        )
+        self.var_proxy_openrouter = tk.BooleanVar(
+            value=(
+                ("openrouter" in init_proxy_apis) or bool(init_or_proxy)
+                if cfg is not None or "proxy_openrouter" not in saved
+                else bool(saved.get("proxy_openrouter"))
+            )
+        )
+        self.var_proxy_custom = tk.BooleanVar(
+            value=(
+                bool(init_dg_proxy or init_or_proxy)
+                if cfg is not None or "proxy_custom" not in saved
+                else bool(saved.get("proxy_custom"))
+            )
+        )
         self.var_deepgram_proxy = tk.StringVar(value=init_dg_proxy or "")
         self.var_openrouter_proxy = tk.StringVar(value=init_or_proxy or "")
 
         self._configure_window_and_styles()
         self._build_layout()
-        self.refresh_devices(initial_device=cfg.device if cfg else None)
+        initial_dev = cfg.device if cfg is not None else (str(saved.get("device", "")).strip() or None)
+        self.refresh_devices(initial_device=initial_dev)
         self._refresh_credentials_badge()
         self._update_controls_state()
 
@@ -985,7 +1161,19 @@ class CaptionerApp:
         self.combo_fa_dir.grid(row=1, column=3, sticky="ew", pady=3)
         self.combo_fa_dir.bind("<<ComboboxSelected>>", self._on_layout_changed)
 
-        ttk.Label(layout_card, text="Box Pos").grid(row=2, column=0, sticky="w", pady=3, padx=(0, 6))
+        ttk.Label(layout_card, text="Text px").grid(row=2, column=0, sticky="w", pady=3, padx=(0, 6))
+        self.entry_en_font_size = ttk.Entry(layout_card, textvariable=self.var_en_font_size, width=8)
+        self.entry_en_font_size.grid(row=2, column=1, sticky="ew", pady=3, padx=(0, 10))
+        self.entry_en_font_size.bind("<Return>", self._on_layout_changed)
+        self.entry_en_font_size.bind("<FocusOut>", self._on_layout_changed)
+
+        ttk.Label(layout_card, text="Guess px").grid(row=2, column=2, sticky="w", pady=3, padx=(0, 6))
+        self.entry_en_guess_font_size = ttk.Entry(layout_card, textvariable=self.var_en_guess_font_size, width=8)
+        self.entry_en_guess_font_size.grid(row=2, column=3, sticky="ew", pady=3)
+        self.entry_en_guess_font_size.bind("<Return>", self._on_layout_changed)
+        self.entry_en_guess_font_size.bind("<FocusOut>", self._on_layout_changed)
+
+        ttk.Label(layout_card, text="Box Pos").grid(row=3, column=0, sticky="w", pady=3, padx=(0, 6))
         self.combo_box_align = ttk.Combobox(
             layout_card,
             textvariable=self.var_box_align,
@@ -993,7 +1181,7 @@ class CaptionerApp:
             state="readonly",
             width=10,
         )
-        self.combo_box_align.grid(row=2, column=1, sticky="ew", pady=3, padx=(0, 10))
+        self.combo_box_align.grid(row=3, column=1, sticky="ew", pady=3, padx=(0, 10))
         self.combo_box_align.bind("<<ComboboxSelected>>", self._on_layout_changed)
 
         ttk.Button(
@@ -1001,13 +1189,13 @@ class CaptionerApp:
             text="Reset Layout",
             style="Secondary.TButton",
             command=self._reset_layout,
-        ).grid(row=2, column=2, columnspan=2, sticky="ew", pady=3)
+        ).grid(row=3, column=2, columnspan=2, sticky="ew", pady=3)
 
         ttk.Label(
             layout_card,
-            text="Applies live via SSE (left / center / right / justify; ltr / rtl / auto)",
+            text="Applies live via SSE (align, direction, font px 12–96)",
             style="Muted.TLabel",
-        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(3, 0))
+        ).grid(row=4, column=0, columnspan=4, sticky="w", pady=(3, 0))
 
         # --- Left Card 4: HTML Subtitle Colors ---
         color_card = self._make_card(left_cards, "HTML Subtitle Colors")
@@ -1505,12 +1693,22 @@ class CaptionerApp:
         self._on_color_preset_selected()
 
     def _read_overlay_layout(self) -> OverlayLayout:
+        try:
+            en_fs = int(self.var_en_font_size.get().strip())
+        except ValueError as exc:
+            raise ConfigError("Text px must be an integer.") from exc
+        try:
+            guess_fs = int(self.var_en_guess_font_size.get().strip())
+        except ValueError as exc:
+            raise ConfigError("Guess px must be an integer.") from exc
         return OverlayLayout(
             en_align=self.var_en_align.get() or DEFAULT_SUBTITLE_EN_ALIGN,
             en_dir=self.var_en_dir.get() or DEFAULT_SUBTITLE_EN_DIR,
             fa_align=self.var_fa_align.get() or DEFAULT_SUBTITLE_FA_ALIGN,
             fa_dir=self.var_fa_dir.get() or DEFAULT_SUBTITLE_FA_DIR,
             box_align=self.var_box_align.get() or DEFAULT_SUBTITLE_BOX_ALIGN,
+            en_font_size=en_fs,
+            en_guess_font_size=guess_fs,
         )
 
     def _apply_preview_layout(self, layout: OverlayLayout) -> None:
@@ -1536,6 +1734,8 @@ class CaptionerApp:
         self.var_fa_align.set(DEFAULT_SUBTITLE_FA_ALIGN)
         self.var_fa_dir.set(DEFAULT_SUBTITLE_FA_DIR)
         self.var_box_align.set(DEFAULT_SUBTITLE_BOX_ALIGN)
+        self.var_en_font_size.set(str(DEFAULT_SUBTITLE_EN_FONT_SIZE))
+        self.var_en_guess_font_size.set(str(DEFAULT_SUBTITLE_EN_GUESS_FONT_SIZE))
         self._on_layout_changed()
 
     def _clear_log(self) -> None:
@@ -1640,6 +1840,8 @@ class CaptionerApp:
             subtitle_fa_align=self.var_fa_align.get(),
             subtitle_fa_dir=self.var_fa_dir.get(),
             subtitle_box_align=self.var_box_align.get(),
+            subtitle_en_font_size_raw=self.var_en_font_size.get(),
+            subtitle_en_guess_font_size_raw=self.var_en_guess_font_size.get(),
             proxy_raw=self.var_proxy.get(),
             proxy_deepgram=self.var_proxy_deepgram.get(),
             proxy_openrouter=self.var_proxy_openrouter.get(),
@@ -1975,8 +2177,46 @@ class CaptionerApp:
 
         self._poll_after_id = self.root.after(80, self._poll_ui)
 
+    def _collect_settings_dict(self) -> dict[str, Any]:
+        try:
+            colors_dict = self._read_overlay_colors().to_dict()
+        except ConfigError:
+            colors_dict = OverlayColors().to_dict()
+        try:
+            layout_dict = self._read_overlay_layout().to_dict()
+        except ConfigError:
+            layout_dict = OverlayLayout().to_dict()
+        return {
+            "device": parse_device_choice(self.var_device.get()),
+            "keyterms_file": self.var_keyterms.get().strip(),
+            "obs_host": self.var_obs_host.get().strip(),
+            "obs_port": self.var_obs_port.get().strip(),
+            "obs_source": self.var_obs_source.get().strip(),
+            "line_width": self.var_line_width.get().strip(),
+            "hold_seconds": self.var_hold.get().strip(),
+            "final_only": bool(self.var_final_only.get()),
+            "browser_en_style": self.var_en_style.get().strip(),
+            "browser_en_lines": self.var_en_lines.get().strip(),
+            "subtitle_colors": colors_dict,
+            "subtitle_layout": layout_dict,
+            "translate": bool(self.var_translate.get()),
+            "translate_model": self.var_translate_model.get().strip(),
+            "translate_mode": self.var_translate_mode.get().strip(),
+            "translate_obs_source": self.var_translate_source.get().strip(),
+            "translate_line_width": self.var_translate_width.get().strip(),
+            "translate_flow": self.var_translate_flow.get().strip(),
+            "proxy": self.var_proxy.get().strip(),
+            "proxy_deepgram": bool(self.var_proxy_deepgram.get()),
+            "proxy_openrouter": bool(self.var_proxy_openrouter.get()),
+            "proxy_custom": bool(self.var_proxy_custom.get()),
+            "deepgram_proxy": self.var_deepgram_proxy.get().strip(),
+            "openrouter_proxy": self.var_openrouter_proxy.get().strip(),
+        }
+
     def on_close(self) -> None:
         self._closing = True
+        if self._persist_on_close:
+            save_gui_settings(self._collect_settings_dict(), self._settings_path)
         try:
             self.root.after_cancel(self._poll_after_id)
         except Exception:
@@ -2008,6 +2248,7 @@ def launch_gui(
     obs_transport_factory: Callable[[str, int, str], OBSTransport] | None = None,
     deepgram_connector_factory: Callable[[str], DeepgramConnector] | None = None,
     translator_factory: Callable[[str, CaptionerConfig], TextTranslator] | None = None,
+    settings_path: Path | None = None,
 ) -> int:
     """Create the Tk root window and run the CaptionerApp event loop."""
     root = tk.Tk()
@@ -2020,6 +2261,7 @@ def launch_gui(
         obs_transport_factory=obs_transport_factory,
         deepgram_connector_factory=deepgram_connector_factory,
         translator_factory=translator_factory,
+        settings_path=settings_path,
     )
     root.mainloop()
     return 0

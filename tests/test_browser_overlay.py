@@ -55,7 +55,7 @@ def test_browser_overlay_serves_html_state_and_live_sse() -> None:
             assert 'id="en-box"' in r_en.text
             assert 'id="en-track"' in r_en.text
             assert 'id="fa-box"' not in r_en.text
-            for style_name in ("combined", "broadcast", "word-reveal", "utterance"):
+            for style_name in ("combined", "broadcast", "word-reveal", "utterance", "split-guess"):
                 assert style_name in r_en.text
             assert "visibilitychange" in r_en.text
 
@@ -270,6 +270,8 @@ def test_overlay_layout_validation_html_css_and_live_sse_updates(monkeypatch) ->
         "fa_align": "center",
         "fa_dir": "rtl",
         "box_align": "center",
+        "en_font_size": 28,
+        "en_guess_font_size": 28,
     }
 
     with pytest.raises(ConfigError, match="English text alignment"):
@@ -278,12 +280,18 @@ def test_overlay_layout_validation_html_css_and_live_sse_updates(monkeypatch) ->
         OverlayLayout(fa_dir="sideways")
     with pytest.raises(ConfigError, match="box alignment"):
         OverlayLayout(box_align="floating")
+    with pytest.raises(ConfigError, match="English font size"):
+        OverlayLayout(en_font_size=6)
+    with pytest.raises(ConfigError, match="Guess font size"):
+        OverlayLayout(en_guess_font_size=120)
 
     monkeypatch.setenv("SUBTITLE_EN_ALIGN", "left")
     monkeypatch.setenv("SUBTITLE_EN_DIR", "auto")
     monkeypatch.setenv("SUBTITLE_FA_ALIGN", "justify")
     monkeypatch.setenv("SUBTITLE_FA_DIR", "rtl")
     monkeypatch.setenv("SUBTITLE_BOX_ALIGN", "wide")
+    monkeypatch.setenv("SUBTITLE_EN_FONT_SIZE", "34")
+    monkeypatch.setenv("SUBTITLE_EN_GUESS_FONT_SIZE", "22")
     env_layout = load_overlay_layout_from_env()
     assert env_layout == OverlayLayout(
         en_align="left",
@@ -291,6 +299,8 @@ def test_overlay_layout_validation_html_css_and_live_sse_updates(monkeypatch) ->
         fa_align="justify",
         fa_dir="rtl",
         box_align="wide",
+        en_font_size=34,
+        en_guess_font_size=22,
     )
 
     custom_layout = resolve_overlay_layout(
@@ -299,11 +309,16 @@ def test_overlay_layout_validation_html_css_and_live_sse_updates(monkeypatch) ->
         fa_align="right",
         fa_dir="rtl",
         box_align="wide",
+        en_font_size=32,
+        en_guess_font_size=20,
     )
     html = _build_overlay_html("both", layout=custom_layout)
     assert "--en-align: left;" in html
     assert "--en-dir: ltr;" in html
     assert "--en-bidi: plaintext;" in html
+    assert "--en-font-size: 32px;" in html
+    assert "--en-guess-font-size: 20px;" in html
+    assert "en-line-guess" in html
     assert "--fa-align: right;" in html
     assert "--fa-dir: rtl;" in html
     assert "--fa-bidi: isolate;" in html
@@ -361,3 +376,15 @@ def test_overlay_layout_validation_html_css_and_live_sse_updates(monkeypatch) ->
             assert "--stage-justify: flex-end;" in r_html2.text
     finally:
         server.stop()
+
+
+def test_browser_overlay_uses_dynamic_rendered_line_buffer_not_fixed_word_slice() -> None:
+    html = _build_overlay_html("en")
+    assert "text-wrap: wrap;" in html
+    assert "text-wrap: pretty;" not in html
+    assert ".slice(-60)" not in html
+    assert "measureRenderedLines" in html
+    assert "enLockedLines" in html
+    assert "en-line-locked" in html
+    assert "enDropBeforeId" in html
+    assert "ResizeObserver" in html

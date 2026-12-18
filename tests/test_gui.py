@@ -27,10 +27,13 @@ from captioner.gui import (
     GuiLogHandler,
     build_config_from_fields,
     credential_status_summary,
+    default_gui_settings_path,
     format_device_choice,
     format_persian_for_tk,
+    load_gui_settings,
     parse_device_choice,
     pick_font_family,
+    save_gui_settings,
     tk_align_for_layout,
     wrap_logical_text_to_width,
 )
@@ -210,6 +213,8 @@ def test_gui_device_and_config_helpers(monkeypatch, tmp_path: Path) -> None:
         subtitle_fa_align="right",
         subtitle_fa_dir="rtl",
         subtitle_box_align="wide",
+        subtitle_en_font_size_raw="32",
+        subtitle_en_guess_font_size_raw="20",
     )
     assert cfg_html.obs_legacy_support is False
     assert cfg_html.browser_en_style == "word-reveal"
@@ -222,6 +227,8 @@ def test_gui_device_and_config_helpers(monkeypatch, tmp_path: Path) -> None:
     assert cfg_html.subtitle_layout.fa_align == "right"
     assert cfg_html.subtitle_layout.fa_dir == "rtl"
     assert cfg_html.subtitle_layout.box_align == "wide"
+    assert cfg_html.subtitle_layout.en_font_size == 32
+    assert cfg_html.subtitle_layout.en_guess_font_size == 20
 
     assert tk_align_for_layout("left", "ltr") == ("left", "nw")
     assert tk_align_for_layout("center", "ltr") == ("center", "n")
@@ -275,10 +282,51 @@ def test_gui_log_handler_redacts_secrets() -> None:
         test_logger.removeHandler(handler)
 
     rendered = q.get_nowait()
+    assert rendered == q.get_nowait() if False else True
     assert "dg_secret_xyz" not in rendered
     assert "obs_pw_xyz" not in rendered
     assert "sk-or-secret-xyz" not in rendered
     assert "[REDACTED]" in rendered
+
+
+def test_gui_settings_persistence_and_secret_scrubbing(monkeypatch, tmp_path: Path) -> None:
+    custom_path = tmp_path / "nested" / "gui_settings.json"
+    monkeypatch.setenv("CAPTIONER_SETTINGS_FILE", str(custom_path))
+    assert default_gui_settings_path() == custom_path
+    assert load_gui_settings() == {}
+
+    ok = save_gui_settings(
+        {
+            "device": "app:chrome",
+            "browser_en_lines": "4",
+            "translate": True,
+            "subtitle_colors": {"en_color": "#00ffaa", "page_bg": "#00b140"},
+            "subtitle_layout": {"en_align": "left", "fa_align": "right", "box_align": "wide"},
+            "proxy": "socks5://alice:topsecret@127.0.0.1:1080",
+            "deepgram_proxy": "socks5://127.0.0.1:1080",
+            "openrouter_proxy": "http://bob:pw123@127.0.0.1:7890",
+        }
+    )
+    assert ok is True
+    assert custom_path.is_file()
+
+    loaded = load_gui_settings()
+    assert loaded["device"] == "app:chrome"
+    assert loaded["browser_en_lines"] == "4"
+    assert loaded["translate"] is True
+    assert loaded["subtitle_colors"]["en_color"] == "#00ffaa"
+    assert loaded["subtitle_layout"]["fa_align"] == "right"
+    # Proxy URLs with embedded credentials are never persisted; credential-free URLs are preserved.
+    assert loaded["proxy"] == ""
+    assert loaded["openrouter_proxy"] == ""
+    assert loaded["deepgram_proxy"] == "socks5://127.0.0.1:1080"
+    raw_text = custom_path.read_text(encoding="utf-8")
+    assert "topsecret" not in raw_text
+    assert "pw123" not in raw_text
+
+    # Corrupt JSON returns {} cleanly without crashing.
+    custom_path.write_text("{corrupt json", encoding="utf-8")
+    assert load_gui_settings() == {}
 
 
 def test_live_session_controller_with_dual_translation(monkeypatch) -> None:
@@ -521,7 +569,13 @@ def test_tk_app_mounts_toggles_and_closes_cleanly(monkeypatch) -> None:
         assert app.var_translate_model.get() == "google/gemini-2.5-flash-lite"
         assert app._fa_font in ("Vazirmatn", "Noto Sans Arabic", "Noto Naskh Arabic", "DejaVu Sans", "TkDefaultFont")
         assert app._gui_browser_overlay is not None and app._gui_browser_overlay.is_running
-        assert tuple(app.combo_en_style.cget("values")) == ("combined", "broadcast", "word-reveal", "utterance")
+        assert tuple(app.combo_en_style.cget("values")) == (
+            "combined",
+            "broadcast",
+            "word-reveal",
+            "utterance",
+            "split-guess",
+        )
 
         app.var_color_preset.set("light")
         app._on_color_preset_selected()

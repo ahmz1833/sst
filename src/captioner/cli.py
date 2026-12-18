@@ -115,7 +115,8 @@ def _add_overlay_args(parser: argparse.ArgumentParser) -> None:
         help=(
             "English HTML subtitle display style: 'combined' (rolling lines + soft word fade + muted interims), "
             "'broadcast' (rolling lines + muted interims), 'word-reveal' (word animation + active highlight), "
-            "or 'utterance' (phrase-by-phrase card) (default: combined)."
+            "'utterance' (phrase-by-phrase card), or 'split-guess' (live guess on a dedicated bottom line, "
+            "appending accepted words above) (default: combined)."
         ),
     )
     parser.add_argument(
@@ -203,6 +204,18 @@ def _add_overlay_args(parser: argparse.ArgumentParser) -> None:
         choices=SUBTITLE_BOX_ALIGNS,
         default=None,
         help="HTML subtitle card horizontal placement: center, left, right, wide (env: SUBTITLE_BOX_ALIGN, default: center).",
+    )
+    parser.add_argument(
+        "--subtitle-en-font-size",
+        type=int,
+        default=None,
+        help="English normal text font size in px, 12..96 (env: SUBTITLE_EN_FONT_SIZE, default: 28).",
+    )
+    parser.add_argument(
+        "--subtitle-en-guess-font-size",
+        type=int,
+        default=None,
+        help="English live guess/interim text font size in px, 12..96 (env: SUBTITLE_EN_GUESS_FONT_SIZE, default: 28).",
     )
 
 
@@ -560,6 +573,8 @@ def _extract_subtitle_layout(args: argparse.Namespace) -> OverlayLayout:
         fa_align=_pick("subtitle_fa_align", "SUBTITLE_FA_ALIGN"),
         fa_dir=_pick("subtitle_fa_dir", "SUBTITLE_FA_DIR"),
         box_align=_pick("subtitle_box_align", "SUBTITLE_BOX_ALIGN"),
+        en_font_size=_pick("subtitle_en_font_size", "SUBTITLE_EN_FONT_SIZE"),
+        en_guess_font_size=_pick("subtitle_en_guess_font_size", "SUBTITLE_EN_GUESS_FONT_SIZE"),
     )
 
 
@@ -762,6 +777,23 @@ def main(
             from captioner.gui import launch_gui
 
             _validate_positive_args(args)
+            raw_tokens = list(sys.argv[1:] if argv is None else argv)
+            try:
+                gui_idx = raw_tokens.index("gui")
+                gui_extra_args = raw_tokens[gui_idx + 1 :]
+            except ValueError:
+                gui_extra_args = []
+
+            if not gui_extra_args:
+                return launch_gui(
+                    initial_config=None,
+                    verbose=bool(args.verbose),
+                    sd_module=sd_module,
+                    obs_transport_factory=obs_transport_factory,
+                    deepgram_connector_factory=deepgram_connector_factory,
+                    translator_factory=translator_factory,
+                )
+
             obs_legacy_support = _extract_obs_legacy_support(args)
             subtitle_colors = _extract_subtitle_colors(args)
             subtitle_layout = _extract_subtitle_layout(args)

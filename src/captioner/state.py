@@ -101,7 +101,7 @@ class CaptionState:
         max_lines: int = 2,
         hold_seconds: float = 3.0,
         inactivity_seconds: float = 4.0,
-        max_committed_words: int = 100,
+        max_committed_words: int = 400,
         final_only: bool = False,
     ) -> None:
         if line_width < 1:
