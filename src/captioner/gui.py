@@ -36,11 +36,16 @@ from captioner.config import (
     DEFAULT_OBS_LEGACY_SUPPORT,
     DEFAULT_OBS_PORT,
     DEFAULT_OBS_SOURCE,
+    DEFAULT_SUBTITLE_BOX_ALIGN,
     DEFAULT_SUBTITLE_CARD_BG,
     DEFAULT_SUBTITLE_CARD_BORDER,
     DEFAULT_SUBTITLE_EN_ACTIVE_COLOR,
+    DEFAULT_SUBTITLE_EN_ALIGN,
     DEFAULT_SUBTITLE_EN_COLOR,
+    DEFAULT_SUBTITLE_EN_DIR,
     DEFAULT_SUBTITLE_EN_INTERIM_COLOR,
+    DEFAULT_SUBTITLE_FA_ALIGN,
+    DEFAULT_SUBTITLE_FA_DIR,
     DEFAULT_SUBTITLE_FA_DUAL_COLOR,
     DEFAULT_SUBTITLE_PAGE_BG,
     DEFAULT_SUBTITLE_SHADOW_COLOR,
@@ -52,6 +57,10 @@ from captioner.config import (
     OVERLAY_COLOR_PRESETS,
     OVERLAY_COLOR_PRESET_NAMES,
     OverlayColors,
+    OverlayLayout,
+    SUBTITLE_BOX_ALIGNS,
+    SUBTITLE_TEXT_ALIGNS,
+    SUBTITLE_TEXT_DIRS,
     SecretRedactingFilter,
     apply_hex_preserving_alpha,
     configure_logging,
@@ -61,6 +70,7 @@ from captioner.config import (
     load_dotenv_if_present,
     load_keyterms,
     load_overlay_colors_from_env,
+    load_overlay_layout_from_env,
     match_overlay_color_preset,
     parse_env_bool,
 )
@@ -193,6 +203,19 @@ def parse_device_choice(choice: str) -> str:
     return stripped
 
 
+def tk_align_for_layout(align: str, direction: str) -> tuple[str, str]:
+    """Map CSS text alignment + direction to Tkinter Label (justify, anchor)."""
+    a = (align or "center").strip().lower()
+    d = (direction or "ltr").strip().lower()
+    if a == "left":
+        return ("left", "nw")
+    if a == "right":
+        return ("right", "ne")
+    if a == "justify":
+        return ("right", "ne") if d == "rtl" else ("left", "nw")
+    return ("center", "n")
+
+
 def credential_status_summary() -> dict[str, bool]:
     """Return non-secret boolean presence flags for required/optional credentials."""
     return {
@@ -229,6 +252,11 @@ def build_config_from_fields(
     subtitle_en_active_color: str = DEFAULT_SUBTITLE_EN_ACTIVE_COLOR,
     subtitle_fa_color: str = "",
     subtitle_shadow_color: str = DEFAULT_SUBTITLE_SHADOW_COLOR,
+    subtitle_en_align: str = DEFAULT_SUBTITLE_EN_ALIGN,
+    subtitle_en_dir: str = DEFAULT_SUBTITLE_EN_DIR,
+    subtitle_fa_align: str = DEFAULT_SUBTITLE_FA_ALIGN,
+    subtitle_fa_dir: str = DEFAULT_SUBTITLE_FA_DIR,
+    subtitle_box_align: str = DEFAULT_SUBTITLE_BOX_ALIGN,
     obs_legacy_support: bool = DEFAULT_OBS_LEGACY_SUPPORT,
     proxy_raw: str = "",
     proxy_deepgram: bool = True,
@@ -318,6 +346,13 @@ def build_config_from_fields(
         fa_color=subtitle_fa_color if subtitle_fa_color.strip() else None,
         shadow_color=subtitle_shadow_color,
     )
+    subtitle_layout = OverlayLayout(
+        en_align=subtitle_en_align,
+        en_dir=subtitle_en_dir,
+        fa_align=subtitle_fa_align,
+        fa_dir=subtitle_fa_dir,
+        box_align=subtitle_box_align,
+    )
 
     proxy = normalize_proxy_url(proxy_raw)
     proxy_apis = tuple(
@@ -355,6 +390,7 @@ def build_config_from_fields(
         browser_en_style=en_style,
         browser_en_lines=en_lines,
         subtitle_colors=subtitle_colors,
+        subtitle_layout=subtitle_layout,
         proxy=proxy,
         proxy_apis=proxy_apis,
         deepgram_proxy=deepgram_proxy,
@@ -425,6 +461,7 @@ class CaptionerApp:
             else parse_env_bool("OBS_LEGACY_SUPPORT", default=DEFAULT_OBS_LEGACY_SUPPORT)
         )
         init_colors = cfg.subtitle_colors if cfg is not None else load_overlay_colors_from_env()
+        init_layout = cfg.subtitle_layout if cfg is not None else load_overlay_layout_from_env()
         self._browser_port: int | None = cfg.browser_port if cfg is not None else DEFAULT_BROWSER_PORT
         self._gui_browser_overlay: BrowserOverlayServer | None = None
         if self._browser_port is not None:
@@ -432,6 +469,7 @@ class CaptionerApp:
                 host=DEFAULT_BROWSER_HOST,
                 port=self._browser_port,
                 colors=init_colors,
+                layout=init_layout,
             )
             try:
                 overlay.start()
@@ -442,6 +480,7 @@ class CaptionerApp:
                     english_style=cfg.browser_en_style if cfg is not None else os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE),
                     english_max_lines=cfg.browser_en_lines if cfg is not None else DEFAULT_BROWSER_EN_LINES,
                     colors=init_colors,
+                    layout=init_layout,
                 )
                 self._gui_browser_overlay = overlay
                 self._browser_port = overlay.port
@@ -477,6 +516,11 @@ class CaptionerApp:
         self.var_color_en_active = tk.StringVar(value=init_colors.en_active_color)
         self.var_color_fa = tk.StringVar(value=init_colors.fa_color or "")
         self.var_color_shadow = tk.StringVar(value=init_colors.shadow_color)
+        self.var_en_align = tk.StringVar(value=init_layout.en_align)
+        self.var_en_dir = tk.StringVar(value=init_layout.en_dir)
+        self.var_fa_align = tk.StringVar(value=init_layout.fa_align)
+        self.var_fa_dir = tk.StringVar(value=init_layout.fa_dir)
+        self.var_box_align = tk.StringVar(value=init_layout.box_align)
         self._color_swatches: dict[str, tk.Button] = {}
         self.combo_mode: ttk.Combobox | None = None
         self.entry_fa_source: ttk.Entry | None = None
@@ -892,7 +936,80 @@ class CaptionerApp:
             command=lambda: self._copy_url(self._browser_fa_url),
         ).grid(row=0, column=3, padx=(2, 0))
 
-        # --- Left Card 3: HTML Subtitle Colors ---
+        # --- Left Card 3: HTML Subtitle Text Layout ---
+        layout_card = self._make_card(left_cards, "HTML Subtitle Text Layout")
+        layout_card.columnconfigure(1, weight=1)
+        layout_card.columnconfigure(3, weight=1)
+
+        ttk.Label(layout_card, text="EN Align").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 6))
+        self.combo_en_align = ttk.Combobox(
+            layout_card,
+            textvariable=self.var_en_align,
+            values=SUBTITLE_TEXT_ALIGNS,
+            state="readonly",
+            width=10,
+        )
+        self.combo_en_align.grid(row=0, column=1, sticky="ew", pady=3, padx=(0, 10))
+        self.combo_en_align.bind("<<ComboboxSelected>>", self._on_layout_changed)
+
+        ttk.Label(layout_card, text="EN Dir").grid(row=0, column=2, sticky="w", pady=3, padx=(0, 6))
+        self.combo_en_dir = ttk.Combobox(
+            layout_card,
+            textvariable=self.var_en_dir,
+            values=SUBTITLE_TEXT_DIRS,
+            state="readonly",
+            width=8,
+        )
+        self.combo_en_dir.grid(row=0, column=3, sticky="ew", pady=3)
+        self.combo_en_dir.bind("<<ComboboxSelected>>", self._on_layout_changed)
+
+        ttk.Label(layout_card, text="FA Align").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 6))
+        self.combo_fa_align = ttk.Combobox(
+            layout_card,
+            textvariable=self.var_fa_align,
+            values=SUBTITLE_TEXT_ALIGNS,
+            state="readonly",
+            width=10,
+        )
+        self.combo_fa_align.grid(row=1, column=1, sticky="ew", pady=3, padx=(0, 10))
+        self.combo_fa_align.bind("<<ComboboxSelected>>", self._on_layout_changed)
+
+        ttk.Label(layout_card, text="FA Dir").grid(row=1, column=2, sticky="w", pady=3, padx=(0, 6))
+        self.combo_fa_dir = ttk.Combobox(
+            layout_card,
+            textvariable=self.var_fa_dir,
+            values=SUBTITLE_TEXT_DIRS,
+            state="readonly",
+            width=8,
+        )
+        self.combo_fa_dir.grid(row=1, column=3, sticky="ew", pady=3)
+        self.combo_fa_dir.bind("<<ComboboxSelected>>", self._on_layout_changed)
+
+        ttk.Label(layout_card, text="Box Pos").grid(row=2, column=0, sticky="w", pady=3, padx=(0, 6))
+        self.combo_box_align = ttk.Combobox(
+            layout_card,
+            textvariable=self.var_box_align,
+            values=SUBTITLE_BOX_ALIGNS,
+            state="readonly",
+            width=10,
+        )
+        self.combo_box_align.grid(row=2, column=1, sticky="ew", pady=3, padx=(0, 10))
+        self.combo_box_align.bind("<<ComboboxSelected>>", self._on_layout_changed)
+
+        ttk.Button(
+            layout_card,
+            text="Reset Layout",
+            style="Secondary.TButton",
+            command=self._reset_layout,
+        ).grid(row=2, column=2, columnspan=2, sticky="ew", pady=3)
+
+        ttk.Label(
+            layout_card,
+            text="Applies live via SSE (left / center / right / justify; ltr / rtl / auto)",
+            style="Muted.TLabel",
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(3, 0))
+
+        # --- Left Card 4: HTML Subtitle Colors ---
         color_card = self._make_card(left_cards, "HTML Subtitle Colors")
         color_card.columnconfigure(1, weight=1)
         color_card.columnconfigure(3, weight=1)
@@ -1200,6 +1317,7 @@ class CaptionerApp:
         )
         self.lbl_preview_fa.pack(fill="x", padx=10, pady=(0, 8))
         self.lbl_preview_fa.bind("<Configure>", self._on_fa_preview_configure)
+        self._apply_preview_layout(self._read_overlay_layout())
 
         log_frame = tk.Frame(right_col, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1)
         log_frame.pack(fill="both", expand=True)
@@ -1386,6 +1504,40 @@ class CaptionerApp:
         self.var_color_preset.set("dark")
         self._on_color_preset_selected()
 
+    def _read_overlay_layout(self) -> OverlayLayout:
+        return OverlayLayout(
+            en_align=self.var_en_align.get() or DEFAULT_SUBTITLE_EN_ALIGN,
+            en_dir=self.var_en_dir.get() or DEFAULT_SUBTITLE_EN_DIR,
+            fa_align=self.var_fa_align.get() or DEFAULT_SUBTITLE_FA_ALIGN,
+            fa_dir=self.var_fa_dir.get() or DEFAULT_SUBTITLE_FA_DIR,
+            box_align=self.var_box_align.get() or DEFAULT_SUBTITLE_BOX_ALIGN,
+        )
+
+    def _apply_preview_layout(self, layout: OverlayLayout) -> None:
+        en_justify, en_anchor = tk_align_for_layout(layout.en_align, layout.en_dir)
+        fa_justify, fa_anchor = tk_align_for_layout(layout.fa_align, layout.fa_dir)
+        self.lbl_preview_en.configure(justify=en_justify, anchor=en_anchor)
+        self.lbl_preview_fa.configure(justify=fa_justify, anchor=fa_anchor)
+
+    def _on_layout_changed(self, _event: tk.Event | None = None) -> None:
+        try:
+            layout = self._read_overlay_layout()
+        except ConfigError:
+            return
+        self._apply_preview_layout(layout)
+        if self._controller is not None and self._controller.is_running:
+            self._controller.set_browser_layout(layout)
+        elif self._gui_browser_overlay is not None:
+            self._gui_browser_overlay.set_layout(layout)
+
+    def _reset_layout(self) -> None:
+        self.var_en_align.set(DEFAULT_SUBTITLE_EN_ALIGN)
+        self.var_en_dir.set(DEFAULT_SUBTITLE_EN_DIR)
+        self.var_fa_align.set(DEFAULT_SUBTITLE_FA_ALIGN)
+        self.var_fa_dir.set(DEFAULT_SUBTITLE_FA_DIR)
+        self.var_box_align.set(DEFAULT_SUBTITLE_BOX_ALIGN)
+        self._on_layout_changed()
+
     def _clear_log(self) -> None:
         self.txt_log.configure(state="normal")
         self.txt_log.delete("1.0", "end")
@@ -1483,6 +1635,11 @@ class CaptionerApp:
             subtitle_en_active_color=self.var_color_en_active.get(),
             subtitle_fa_color=self.var_color_fa.get(),
             subtitle_shadow_color=self.var_color_shadow.get(),
+            subtitle_en_align=self.var_en_align.get(),
+            subtitle_en_dir=self.var_en_dir.get(),
+            subtitle_fa_align=self.var_fa_align.get(),
+            subtitle_fa_dir=self.var_fa_dir.get(),
+            subtitle_box_align=self.var_box_align.get(),
             proxy_raw=self.var_proxy.get(),
             proxy_deepgram=self.var_proxy_deepgram.get(),
             proxy_openrouter=self.var_proxy_openrouter.get(),
@@ -1875,6 +2032,7 @@ def main() -> int:
     try:
         parse_env_bool("OBS_LEGACY_SUPPORT", default=DEFAULT_OBS_LEGACY_SUPPORT)
         load_overlay_colors_from_env()
+        load_overlay_layout_from_env()
     except ConfigError as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1

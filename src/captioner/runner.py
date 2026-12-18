@@ -29,6 +29,7 @@ from captioner.config import (
     CaptionerConfig,
     ConfigError,
     OverlayColors,
+    OverlayLayout,
     require_deepgram_api_key,
     require_obs_password,
     require_openrouter_api_key,
@@ -107,6 +108,7 @@ class CaptionPipeline:
         browser_en_style: str = DEFAULT_ENGLISH_STYLE,
         browser_en_lines: int = DEFAULT_ENGLISH_MAX_LINES,
         browser_colors: OverlayColors | None = None,
+        browser_layout: OverlayLayout | None = None,
     ) -> None:
         self.state = state
         self.obs_writer = obs_writer
@@ -122,6 +124,7 @@ class CaptionPipeline:
         self._browser_en_style = browser_en_style
         self._browser_en_lines = browser_en_lines
         self._browser_colors = browser_colors if browser_colors is not None else OverlayColors()
+        self._browser_layout = browser_layout if browser_layout is not None else OverlayLayout()
         self._lock = threading.Lock()
 
     def set_browser_en_options(self, *, style: str, lines: int) -> None:
@@ -133,6 +136,11 @@ class CaptionPipeline:
     def set_browser_colors(self, colors: OverlayColors) -> None:
         with self._lock:
             self._browser_colors = colors
+        self._sync_browser_overlay()
+
+    def set_browser_layout(self, layout: OverlayLayout) -> None:
+        with self._lock:
+            self._browser_layout = layout
         self._sync_browser_overlay()
 
     def _sync_browser_overlay(self) -> None:
@@ -147,6 +155,7 @@ class CaptionPipeline:
             en_style = self._browser_en_style
             en_lines = self._browser_en_lines
             colors = self._browser_colors
+            layout = self._browser_layout
             fa = self.translation_state.display if self.translation_state is not None else ""
             segs = (
                 [{"id": s.id, "text": s.text} for s in self.translation_state.segments]
@@ -168,6 +177,7 @@ class CaptionPipeline:
             english_style=en_style,
             english_max_lines=en_lines,
             colors=colors,
+            layout=layout,
         )
 
     def _format_fa_for_obs(self, text: str) -> str:
@@ -656,6 +666,7 @@ class LiveSessionController:
                     english_style=self.config.browser_en_style,
                     english_max_lines=self.config.browser_en_lines,
                     colors=self.config.subtitle_colors,
+                    layout=self.config.subtitle_layout,
                 )
             except OSError as exc:
                 if preflight.obs_transport is not None:
@@ -668,6 +679,7 @@ class LiveSessionController:
                 host=DEFAULT_BROWSER_HOST,
                 port=self.config.browser_port,
                 colors=self.config.subtitle_colors,
+                layout=self.config.subtitle_layout,
             )
             owns_browser_overlay = True
             try:
@@ -679,6 +691,7 @@ class LiveSessionController:
                     english_style=self.config.browser_en_style,
                     english_max_lines=self.config.browser_en_lines,
                     colors=self.config.subtitle_colors,
+                    layout=self.config.subtitle_layout,
                 )
             except OSError as exc:
                 if preflight.obs_transport is not None:
@@ -770,6 +783,7 @@ class LiveSessionController:
             browser_en_style=self.config.browser_en_style,
             browser_en_lines=self.config.browser_en_lines,
             browser_colors=self.config.subtitle_colors,
+            browser_layout=self.config.subtitle_layout,
         )
         pipeline_ref.append(pipeline)
 
@@ -932,6 +946,12 @@ class LiveSessionController:
             pipeline = self._pipeline
         if pipeline is not None:
             pipeline.set_browser_colors(colors)
+
+    def set_browser_layout(self, layout: OverlayLayout) -> None:
+        with self._lock:
+            pipeline = self._pipeline
+        if pipeline is not None:
+            pipeline.set_browser_layout(layout)
 
     def clear_captions(self) -> None:
         with self._lock:

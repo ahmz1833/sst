@@ -14,12 +14,15 @@ from captioner.config import (
     ConfigError,
     OVERLAY_COLOR_PRESETS,
     OverlayColors,
+    OverlayLayout,
     apply_hex_preserving_alpha,
     css_color_to_tk_hex,
     is_transparent_color,
     load_overlay_colors_from_env,
+    load_overlay_layout_from_env,
     match_overlay_color_preset,
     resolve_overlay_colors,
+    resolve_overlay_layout,
     validate_css_color,
 )
 
@@ -255,5 +258,106 @@ def test_browser_overlay_custom_colors_html_and_live_sse_updates() -> None:
             r_html2 = client.get(f"{base}/fa")
             assert f"--card-bg: {updated_colors.card_bg};" in r_html2.text
             assert f"--fa-color: {updated_colors.fa_color};" in r_html2.text
+    finally:
+        server.stop()
+
+
+def test_overlay_layout_validation_html_css_and_live_sse_updates(monkeypatch) -> None:
+    default_layout = OverlayLayout()
+    assert default_layout.to_dict() == {
+        "en_align": "center",
+        "en_dir": "ltr",
+        "fa_align": "center",
+        "fa_dir": "rtl",
+        "box_align": "center",
+    }
+
+    with pytest.raises(ConfigError, match="English text alignment"):
+        OverlayLayout(en_align="diagonal")
+    with pytest.raises(ConfigError, match="Persian text direction"):
+        OverlayLayout(fa_dir="sideways")
+    with pytest.raises(ConfigError, match="box alignment"):
+        OverlayLayout(box_align="floating")
+
+    monkeypatch.setenv("SUBTITLE_EN_ALIGN", "left")
+    monkeypatch.setenv("SUBTITLE_EN_DIR", "auto")
+    monkeypatch.setenv("SUBTITLE_FA_ALIGN", "justify")
+    monkeypatch.setenv("SUBTITLE_FA_DIR", "rtl")
+    monkeypatch.setenv("SUBTITLE_BOX_ALIGN", "wide")
+    env_layout = load_overlay_layout_from_env()
+    assert env_layout == OverlayLayout(
+        en_align="left",
+        en_dir="auto",
+        fa_align="justify",
+        fa_dir="rtl",
+        box_align="wide",
+    )
+
+    custom_layout = resolve_overlay_layout(
+        en_align="left",
+        en_dir="auto",
+        fa_align="right",
+        fa_dir="rtl",
+        box_align="wide",
+    )
+    html = _build_overlay_html("both", layout=custom_layout)
+    assert "--en-align: left;" in html
+    assert "--en-dir: ltr;" in html
+    assert "--en-bidi: plaintext;" in html
+    assert "--fa-align: right;" in html
+    assert "--fa-dir: rtl;" in html
+    assert "--fa-bidi: isolate;" in html
+    assert "--card-width: 92vw;" in html
+    assert 'id="en-box" class="en-viewport" dir="auto"' in html
+    assert 'id="fa-box" class="fa-stream" dir="rtl"' in html
+    assert "LAYOUT_OVERRIDES" in html
+    assert "applyLayout" in html
+
+    server = BrowserOverlayServer(host="127.0.0.1", port=0, layout=custom_layout)
+    server.start()
+    try:
+        base = server.base_url
+        with httpx.Client(timeout=3.0) as client:
+            r_state = client.get(f"{base}/state")
+            assert r_state.json()["layout"] == custom_layout.to_dict()
+
+        received: list[dict] = []
+        stream_ready = threading.Event()
+
+        def read_sse() -> None:
+            with httpx.Client(timeout=5.0) as client:
+                with client.stream("GET", f"{base}/events") as resp:
+                    stream_ready.set()
+                    for line in resp.iter_lines():
+                        if line.startswith("data: "):
+                            received.append(json.loads(line[6:]))
+                            if len(received) >= 2:
+                                break
+
+        t = threading.Thread(target=read_sse, daemon=True)
+        t.start()
+        assert stream_ready.wait(timeout=2.0)
+        time.sleep(0.05)
+
+        next_layout = OverlayLayout(
+            en_align="justify",
+            en_dir="rtl",
+            fa_align="left",
+            fa_dir="ltr",
+            box_align="right",
+        )
+        server.set_layout(next_layout)
+        t.join(timeout=2.0)
+
+        assert len(received) >= 2
+        assert received[-1]["layout"] == next_layout.to_dict()
+
+        with httpx.Client(timeout=3.0) as client:
+            r_html2 = client.get(f"{base}/")
+            assert "--en-align: justify;" in r_html2.text
+            assert "--en-dir: rtl;" in r_html2.text
+            assert "--fa-align: left;" in r_html2.text
+            assert "--fa-dir: ltr;" in r_html2.text
+            assert "--stage-justify: flex-end;" in r_html2.text
     finally:
         server.stop()

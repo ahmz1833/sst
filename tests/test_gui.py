@@ -31,6 +31,7 @@ from captioner.gui import (
     format_persian_for_tk,
     parse_device_choice,
     pick_font_family,
+    tk_align_for_layout,
     wrap_logical_text_to_width,
 )
 from captioner.obs_client import OBSSourceInfo, validate_text_input_settings
@@ -204,6 +205,11 @@ def test_gui_device_and_config_helpers(monkeypatch, tmp_path: Path) -> None:
         subtitle_page_bg="#00b140",
         subtitle_en_color="#ffffff",
         subtitle_fa_color="#fde047",
+        subtitle_en_align="left",
+        subtitle_en_dir="auto",
+        subtitle_fa_align="right",
+        subtitle_fa_dir="rtl",
+        subtitle_box_align="wide",
     )
     assert cfg_html.obs_legacy_support is False
     assert cfg_html.browser_en_style == "word-reveal"
@@ -211,6 +217,17 @@ def test_gui_device_and_config_helpers(monkeypatch, tmp_path: Path) -> None:
     assert cfg_html.subtitle_colors.page_bg == "#00b140"
     assert cfg_html.subtitle_colors.en_color == "#ffffff"
     assert cfg_html.subtitle_colors.fa_color == "#fde047"
+    assert cfg_html.subtitle_layout.en_align == "left"
+    assert cfg_html.subtitle_layout.en_dir == "auto"
+    assert cfg_html.subtitle_layout.fa_align == "right"
+    assert cfg_html.subtitle_layout.fa_dir == "rtl"
+    assert cfg_html.subtitle_layout.box_align == "wide"
+
+    assert tk_align_for_layout("left", "ltr") == ("left", "nw")
+    assert tk_align_for_layout("center", "ltr") == ("center", "n")
+    assert tk_align_for_layout("right", "rtl") == ("right", "ne")
+    assert tk_align_for_layout("justify", "rtl") == ("right", "ne")
+    assert tk_align_for_layout("justify", "ltr") == ("left", "nw")
 
     with pytest.raises(ConfigError, match="Invalid CSS color"):
         build_config_from_fields(
@@ -461,6 +478,13 @@ def test_live_session_controller_obs_agnostic_default_and_live_colors(monkeypatc
             controller.set_browser_colors(OVERLAY_COLOR_PRESETS["light"])
             overlay_state2 = json.loads(overlay.snapshot_json())
             assert overlay_state2["colors"] == OVERLAY_COLOR_PRESETS["light"].to_dict()
+
+            from captioner.config import OverlayLayout
+
+            new_layout = OverlayLayout(en_align="left", en_dir="ltr", fa_align="right", fa_dir="rtl", box_align="wide")
+            controller.set_browser_layout(new_layout)
+            overlay_state3 = json.loads(overlay.snapshot_json())
+            assert overlay_state3["layout"] == new_layout.to_dict()
         finally:
             controller.stop()
     finally:
@@ -502,6 +526,13 @@ def test_tk_app_mounts_toggles_and_closes_cleanly(monkeypatch) -> None:
         app.var_color_preset.set("light")
         app._on_color_preset_selected()
         assert app._gui_browser_overlay.colors.en_color == "#0f172a"
+
+        app.var_fa_align.set("right")
+        app.var_fa_dir.set("rtl")
+        app.var_box_align.set("wide")
+        app._on_layout_changed()
+        assert app._gui_browser_overlay.layout.fa_align == "right"
+        assert app._gui_browser_overlay.layout.box_align == "wide"
 
         # Persian preview shapes and Bidi-reorders for X11 Tk 8.6 Xft rendering.
         app._apply_snapshot(

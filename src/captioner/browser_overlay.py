@@ -14,6 +14,7 @@ from captioner.config import (
     DEFAULT_SUBTITLE_FA_SOLO_COLOR,
     OVERLAY_COLOR_PRESETS,
     OverlayColors,
+    OverlayLayout,
     is_transparent_color,
 )
 
@@ -27,24 +28,44 @@ DEFAULT_ENGLISH_STYLE = "combined"
 DEFAULT_ENGLISH_MAX_LINES = 2
 
 
-def _build_overlay_html(mode: str, colors: OverlayColors | None = None) -> str:
+def _stage_justify_for_box_align(box_align: str) -> str:
+    if box_align == "left":
+        return "flex-start"
+    if box_align == "right":
+        return "flex-end"
+    return "center"
+
+
+def _build_overlay_html(
+    mode: str,
+    colors: OverlayColors | None = None,
+    layout: OverlayLayout | None = None,
+) -> str:
     """Return self-contained HTML/CSS/JS live subtitle overlay ('both', 'fa', or 'en')."""
     show_en = mode in ("both", "en")
     show_fa = mode in ("both", "fa")
     palette = colors if colors is not None else OverlayColors()
+    lay = layout if layout is not None else OverlayLayout()
 
     card_shadow = "none" if is_transparent_color(palette.card_bg) else "0 8px 28px rgba(0, 0, 0, 0.45)"
     text_shadow = "none" if is_transparent_color(palette.shadow_color) else f"0 2px 6px {palette.shadow_color}"
     fa_default_color = DEFAULT_SUBTITLE_FA_DUAL_COLOR if show_en else DEFAULT_SUBTITLE_FA_SOLO_COLOR
     fa_color_line = f"\n    --fa-color: {palette.fa_color};" if palette.fa_color else ""
 
+    stage_justify = _stage_justify_for_box_align(lay.box_align)
+    card_width = "92vw" if lay.box_align == "wide" else "auto"
+    en_css_dir = "ltr" if lay.en_dir == "auto" else lay.en_dir
+    en_css_bidi = "plaintext" if lay.en_dir == "auto" else "isolate"
+    fa_css_dir = "rtl" if lay.fa_dir == "auto" else lay.fa_dir
+    fa_css_bidi = "plaintext" if lay.fa_dir == "auto" else "isolate"
+
     en_block = (
-        '<div id="en-box" class="en-viewport" dir="ltr"><div id="en-track" class="en-track"></div></div>'
+        f'<div id="en-box" class="en-viewport" dir="{lay.en_dir}"><div id="en-track" class="en-track"></div></div>'
         if show_en
         else ""
     )
     fa_block = (
-        '<div id="fa-box" class="fa-stream" dir="rtl" lang="fa"></div>'
+        f'<div id="fa-box" class="fa-stream" dir="{lay.fa_dir}" lang="fa"></div>'
         if show_fa
         else ""
     )
@@ -66,6 +87,14 @@ def _build_overlay_html(mode: str, colors: OverlayColors | None = None) -> str:
     --en-active-color: {palette.en_active_color};
     --fa-default-color: {fa_default_color};{fa_color_line}
     --text-shadow: {text_shadow};
+    --stage-justify: {stage_justify};
+    --card-width: {card_width};
+    --en-align: {lay.en_align};
+    --en-dir: {en_css_dir};
+    --en-bidi: {en_css_bidi};
+    --fa-align: {lay.fa_align};
+    --fa-dir: {fa_css_dir};
+    --fa-bidi: {fa_css_bidi};
   }}
   * {{
     box-sizing: border-box;
@@ -83,10 +112,11 @@ def _build_overlay_html(mode: str, colors: OverlayColors | None = None) -> str:
     height: 100%;
     display: flex;
     align-items: flex-end;
-    justify-content: center;
+    justify-content: var(--stage-justify);
     padding: 20px 36px 28px 36px;
   }}
   .caption-card {{
+    width: var(--card-width);
     max-width: 92vw;
     min-width: 260px;
     padding: 14px 26px;
@@ -122,22 +152,20 @@ def _build_overlay_html(mode: str, colors: OverlayColors | None = None) -> str:
     font-weight: 600;
     line-height: 1.38;
     color: var(--en-color);
-    text-align: center;
-    unicode-bidi: plaintext;
+    text-align: var(--en-align);
+    text-align-last: auto;
+    direction: var(--en-dir);
+    unicode-bidi: var(--en-bidi);
     text-wrap: pretty;
     will-change: transform, opacity;
   }}
   .en-word {{
     display: inline-block;
-    margin-right: 0.27em;
     color: var(--en-color);
     opacity: 1;
     text-shadow: var(--text-shadow);
     transition: color 360ms ease, opacity 160ms ease;
     will-change: opacity, transform;
-  }}
-  .en-word:last-child {{
-    margin-right: 0;
   }}
   .en-provisional {{
     opacity: 0.70;
@@ -180,9 +208,10 @@ def _build_overlay_html(mode: str, colors: OverlayColors | None = None) -> str:
     font-weight: 600;
     line-height: 1.5;
     color: var(--fa-color, var(--fa-default-color));
-    text-align: center;
-    direction: rtl;
-    unicode-bidi: plaintext;
+    text-align: var(--fa-align);
+    text-align-last: auto;
+    direction: var(--fa-dir);
+    unicode-bidi: var(--fa-bidi);
     white-space: pre-wrap;
     word-break: break-word;
     text-shadow: var(--text-shadow);
@@ -302,10 +331,64 @@ def _build_overlay_html(mode: str, colors: OverlayColors | None = None) -> str:
 
     applyColors(null);
 
+    const VALID_ALIGNS = new Set(["left", "center", "right", "justify"]);
+    const VALID_DIRS = new Set(["ltr", "rtl", "auto"]);
+    const VALID_BOX_ALIGNS = new Set(["center", "left", "right", "wide"]);
+
+    function pickOption(val, validSet) {{
+      if (typeof val !== "string") return null;
+      const lower = val.trim().toLowerCase();
+      return validSet.has(lower) ? lower : null;
+    }}
+
+    const sharedAlignOverride = pickOption(params.get("align"), VALID_ALIGNS);
+    const sharedDirOverride = pickOption(params.get("dir"), VALID_DIRS);
+    const LAYOUT_OVERRIDES = {{
+      en_align: pickOption(params.get("en_align"), VALID_ALIGNS) || sharedAlignOverride,
+      en_dir: pickOption(params.get("en_dir"), VALID_DIRS) || sharedDirOverride,
+      fa_align: pickOption(params.get("fa_align"), VALID_ALIGNS) || sharedAlignOverride,
+      fa_dir: pickOption(params.get("fa_dir"), VALID_DIRS) || sharedDirOverride,
+      box_align: pickOption(params.get("box_align"), VALID_BOX_ALIGNS),
+    }};
+
     const card = document.getElementById("card");
     const enBox = document.getElementById("en-box");
     const enTrack = document.getElementById("en-track");
     const faBox = document.getElementById("fa-box");
+
+    function applyLayout(serverLayout) {{
+      const rootStyle = document.documentElement.style;
+      const src = (serverLayout && typeof serverLayout === "object") ? serverLayout : {{}};
+
+      const enAlign = LAYOUT_OVERRIDES.en_align || pickOption(src.en_align, VALID_ALIGNS);
+      if (enAlign) rootStyle.setProperty("--en-align", enAlign);
+
+      const enDir = LAYOUT_OVERRIDES.en_dir || pickOption(src.en_dir, VALID_DIRS);
+      if (enDir) {{
+        rootStyle.setProperty("--en-dir", enDir === "auto" ? "ltr" : enDir);
+        rootStyle.setProperty("--en-bidi", enDir === "auto" ? "plaintext" : "isolate");
+        if (enBox) enBox.setAttribute("dir", enDir);
+      }}
+
+      const faAlign = LAYOUT_OVERRIDES.fa_align || pickOption(src.fa_align, VALID_ALIGNS);
+      if (faAlign) rootStyle.setProperty("--fa-align", faAlign);
+
+      const faDir = LAYOUT_OVERRIDES.fa_dir || pickOption(src.fa_dir, VALID_DIRS);
+      if (faDir) {{
+        rootStyle.setProperty("--fa-dir", faDir === "auto" ? "rtl" : faDir);
+        rootStyle.setProperty("--fa-bidi", faDir === "auto" ? "plaintext" : "isolate");
+        if (faBox) faBox.setAttribute("dir", faDir);
+      }}
+
+      const boxAlign = LAYOUT_OVERRIDES.box_align || pickOption(src.box_align, VALID_BOX_ALIGNS);
+      if (boxAlign) {{
+        const justify = boxAlign === "left" ? "flex-start" : (boxAlign === "right" ? "flex-end" : "center");
+        rootStyle.setProperty("--stage-justify", justify);
+        rootStyle.setProperty("--card-width", boxAlign === "wide" ? "92vw" : "auto");
+      }}
+    }}
+
+    applyLayout(null);
     const ANIM = "transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease";
     const EN_ROLL_ANIM = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
 
@@ -444,7 +527,12 @@ def _build_overlay_html(mode: str, colors: OverlayColors | None = None) -> str:
       seenCommittedIds = nextSeenIds;
       prevProvisionalCount = provisional.length;
 
-      enTrack.replaceChildren(...nextNodes);
+      const spacedNodes = [];
+      nextNodes.forEach((node, idx) => {{
+        if (idx > 0) spacedNodes.push(document.createTextNode(" "));
+        spacedNodes.push(node);
+      }});
+      enTrack.replaceChildren(...spacedNodes);
 
       const lh = parseFloat(getComputedStyle(enTrack).lineHeight) || 38.64;
       if (style === "utterance" && !LINES_OVERRIDE) {{
@@ -552,6 +640,9 @@ def _build_overlay_html(mode: str, colors: OverlayColors | None = None) -> str:
       if (state.colors) {{
         applyColors(state.colors);
       }}
+      if (state.layout) {{
+        applyLayout(state.layout);
+      }}
       const hasEn = renderEnglishWords(state);
       const fa = state.persian || "";
       const flow = state.translate_flow || "stream";
@@ -653,6 +744,7 @@ class BrowserOverlayServer:
         port: int = DEFAULT_BROWSER_PORT,
         *,
         colors: OverlayColors | None = None,
+        layout: OverlayLayout | None = None,
     ) -> None:
         self.host = host
         self._requested_port = port
@@ -667,6 +759,7 @@ class BrowserOverlayServer:
         self._english_style: str = DEFAULT_ENGLISH_STYLE
         self._english_max_lines: int = DEFAULT_ENGLISH_MAX_LINES
         self._colors: OverlayColors = colors if colors is not None else OverlayColors()
+        self._layout: OverlayLayout = layout if layout is not None else OverlayLayout()
         self._persian = ""
         self._persian_segments: tuple[dict[str, Any], ...] = ()
         self._translate_flow = "stream"
@@ -695,6 +788,11 @@ class BrowserOverlayServer:
         with self._lock:
             return self._colors
 
+    @property
+    def layout(self) -> OverlayLayout:
+        with self._lock:
+            return self._layout
+
     def _snapshot_dict_locked(self) -> dict[str, Any]:
         return {
             "english": self._english,
@@ -705,6 +803,7 @@ class BrowserOverlayServer:
             "english_style": self._english_style,
             "english_max_lines": self._english_max_lines,
             "colors": self._colors.to_dict(),
+            "layout": self._layout.to_dict(),
             "persian": self._persian,
             "persian_segments": list(self._persian_segments),
             "translate_flow": self._translate_flow,
@@ -728,6 +827,18 @@ class BrowserOverlayServer:
         for q in clients:
             q.put(payload)
 
+    def set_layout(self, layout: OverlayLayout) -> None:
+        """Update overlay text alignment/direction/box layout and push immediately via SSE."""
+        with self._lock:
+            if layout == self._layout:
+                return
+            self._layout = layout
+            self._revision += 1
+            payload = json.dumps(self._snapshot_dict_locked(), ensure_ascii=False)
+            clients = list(self._clients)
+        for q in clients:
+            q.put(payload)
+
     def publish(
         self,
         english: str,
@@ -743,6 +854,7 @@ class BrowserOverlayServer:
         english_style: str = DEFAULT_ENGLISH_STYLE,
         english_max_lines: int = DEFAULT_ENGLISH_MAX_LINES,
         colors: OverlayColors | None = None,
+        layout: OverlayLayout | None = None,
     ) -> None:
         if persian_segments is None:
             seg_tuple: tuple[dict[str, Any], ...] = (
@@ -782,6 +894,7 @@ class BrowserOverlayServer:
 
         with self._lock:
             next_colors = colors if colors is not None else self._colors
+            next_layout = layout if layout is not None else self._layout
             if (
                 english == self._english
                 and en_words_tuple == self._english_words
@@ -791,6 +904,7 @@ class BrowserOverlayServer:
                 and style_norm == self._english_style
                 and lines_norm == self._english_max_lines
                 and next_colors == self._colors
+                and next_layout == self._layout
                 and persian == self._persian
                 and seg_tuple == self._persian_segments
                 and translate_flow == self._translate_flow
@@ -805,6 +919,7 @@ class BrowserOverlayServer:
             self._english_style = style_norm
             self._english_max_lines = lines_norm
             self._colors = next_colors
+            self._layout = next_layout
             self._persian = persian
             self._persian_segments = seg_tuple
             self._translate_flow = translate_flow
@@ -852,21 +967,21 @@ class BrowserOverlayServer:
                     self._send_bytes(
                         200,
                         "text/html; charset=utf-8",
-                        _build_overlay_html("both", colors=overlay.colors).encode("utf-8"),
+                        _build_overlay_html("both", colors=overlay.colors, layout=overlay.layout).encode("utf-8"),
                     )
                     return
                 if path == "/fa":
                     self._send_bytes(
                         200,
                         "text/html; charset=utf-8",
-                        _build_overlay_html("fa", colors=overlay.colors).encode("utf-8"),
+                        _build_overlay_html("fa", colors=overlay.colors, layout=overlay.layout).encode("utf-8"),
                     )
                     return
                 if path == "/en":
                     self._send_bytes(
                         200,
                         "text/html; charset=utf-8",
-                        _build_overlay_html("en", colors=overlay.colors).encode("utf-8"),
+                        _build_overlay_html("en", colors=overlay.colors, layout=overlay.layout).encode("utf-8"),
                     )
                     return
                 if path == "/state":

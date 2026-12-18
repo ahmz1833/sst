@@ -40,11 +40,16 @@ from captioner.config import (
     DEFAULT_TRANSLATE_OBS_SOURCE,
     OVERLAY_COLOR_PRESET_NAMES,
     OverlayColors,
+    OverlayLayout,
+    SUBTITLE_BOX_ALIGNS,
+    SUBTITLE_TEXT_ALIGNS,
+    SUBTITLE_TEXT_DIRS,
     configure_logging,
     load_dotenv_if_present,
     load_keyterms,
     parse_env_bool,
     resolve_overlay_colors,
+    resolve_overlay_layout,
 )
 from captioner.obs_client import OBSConnectionError, OBSSourceError, OBSTransport
 from captioner.deepgram_client import DeepgramConnector
@@ -168,6 +173,36 @@ def _add_overlay_args(parser: argparse.ArgumentParser) -> None:
         "--subtitle-shadow-color",
         default=None,
         help="HTML subtitle text shadow CSS color (env: SUBTITLE_SHADOW_COLOR; use 'transparent' to disable).",
+    )
+    parser.add_argument(
+        "--subtitle-en-align",
+        choices=SUBTITLE_TEXT_ALIGNS,
+        default=None,
+        help="English HTML subtitle text alignment: left, center, right, justify (env: SUBTITLE_EN_ALIGN, default: center).",
+    )
+    parser.add_argument(
+        "--subtitle-en-dir",
+        choices=SUBTITLE_TEXT_DIRS,
+        default=None,
+        help="English HTML subtitle text direction: ltr, rtl, auto (env: SUBTITLE_EN_DIR, default: ltr).",
+    )
+    parser.add_argument(
+        "--subtitle-fa-align",
+        choices=SUBTITLE_TEXT_ALIGNS,
+        default=None,
+        help="Persian HTML subtitle text alignment: left, center, right, justify (env: SUBTITLE_FA_ALIGN, default: center).",
+    )
+    parser.add_argument(
+        "--subtitle-fa-dir",
+        choices=SUBTITLE_TEXT_DIRS,
+        default=None,
+        help="Persian HTML subtitle text direction: rtl, ltr, auto (env: SUBTITLE_FA_DIR, default: rtl).",
+    )
+    parser.add_argument(
+        "--subtitle-box-align",
+        choices=SUBTITLE_BOX_ALIGNS,
+        default=None,
+        help="HTML subtitle card horizontal placement: center, left, right, wide (env: SUBTITLE_BOX_ALIGN, default: center).",
     )
 
 
@@ -509,6 +544,25 @@ def _extract_subtitle_colors(args: argparse.Namespace) -> OverlayColors:
     )
 
 
+def _extract_subtitle_layout(args: argparse.Namespace) -> OverlayLayout:
+    def _pick(attr: str, env_var: str) -> str | None:
+        cli_val = getattr(args, attr, None)
+        if cli_val is not None:
+            return str(cli_val)
+        env_val = os.environ.get(env_var)
+        if env_val is not None and env_val.strip():
+            return env_val
+        return None
+
+    return resolve_overlay_layout(
+        en_align=_pick("subtitle_en_align", "SUBTITLE_EN_ALIGN"),
+        en_dir=_pick("subtitle_en_dir", "SUBTITLE_EN_DIR"),
+        fa_align=_pick("subtitle_fa_align", "SUBTITLE_FA_ALIGN"),
+        fa_dir=_pick("subtitle_fa_dir", "SUBTITLE_FA_DIR"),
+        box_align=_pick("subtitle_box_align", "SUBTITLE_BOX_ALIGN"),
+    )
+
+
 def _cmd_check(
     args: argparse.Namespace,
     *,
@@ -520,6 +574,7 @@ def _cmd_check(
     _validate_positive_args(args)
     obs_legacy_support = _extract_obs_legacy_support(args)
     subtitle_colors = _extract_subtitle_colors(args)
+    subtitle_layout = _extract_subtitle_layout(args)
     proxy, proxy_apis, deepgram_proxy, openrouter_proxy = _extract_proxy_config(args)
     browser_port = None if getattr(args, "no_browser_server", False) else args.browser_port
     config = CaptionerConfig(
@@ -537,6 +592,7 @@ def _cmd_check(
         browser_en_style=args.browser_en_style,
         browser_en_lines=args.browser_en_lines,
         subtitle_colors=subtitle_colors,
+        subtitle_layout=subtitle_layout,
         proxy=proxy,
         proxy_apis=proxy_apis,
         deepgram_proxy=deepgram_proxy,
@@ -612,6 +668,7 @@ def _cmd_run(
     _validate_positive_args(args)
     obs_legacy_support = _extract_obs_legacy_support(args)
     subtitle_colors = _extract_subtitle_colors(args)
+    subtitle_layout = _extract_subtitle_layout(args)
     proxy, proxy_apis, deepgram_proxy, openrouter_proxy = _extract_proxy_config(args)
     keyterms = load_keyterms(args.keyterms_file) if args.keyterms_file else ()
     browser_port = None if getattr(args, "no_browser_server", False) else args.browser_port
@@ -643,6 +700,7 @@ def _cmd_run(
         browser_en_style=args.browser_en_style,
         browser_en_lines=args.browser_en_lines,
         subtitle_colors=subtitle_colors,
+        subtitle_layout=subtitle_layout,
         proxy=proxy,
         proxy_apis=proxy_apis,
         deepgram_proxy=deepgram_proxy,
@@ -706,6 +764,7 @@ def main(
             _validate_positive_args(args)
             obs_legacy_support = _extract_obs_legacy_support(args)
             subtitle_colors = _extract_subtitle_colors(args)
+            subtitle_layout = _extract_subtitle_layout(args)
             proxy, proxy_apis, deepgram_proxy, openrouter_proxy = _extract_proxy_config(args)
             browser_port = None if getattr(args, "no_browser_server", False) else args.browser_port
             initial_config = CaptionerConfig(
@@ -731,6 +790,7 @@ def main(
                 browser_en_style=args.browser_en_style,
                 browser_en_lines=args.browser_en_lines,
                 subtitle_colors=subtitle_colors,
+                subtitle_layout=subtitle_layout,
                 proxy=proxy,
                 proxy_apis=proxy_apis,
                 deepgram_proxy=deepgram_proxy,

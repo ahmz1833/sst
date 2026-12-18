@@ -76,6 +76,8 @@ Per-view URL overrides also work directly in the browser address bar (no `#` enc
 http://127.0.0.1:8765/?page_bg=00b140&en_color=ffffff&fa_color=ffd700&card_bg=rgba(0,0,0,0.8)
 ```
 
+You can also adjust **text justification, direction, and box placement** live in the GUI (**HTML Subtitle Text Layout** card), via CLI flags (`--subtitle-en-align`, `--subtitle-en-dir`, `--subtitle-fa-align`, `--subtitle-fa-dir`, `--subtitle-box-align`), via `.env` (`SUBTITLE_EN_ALIGN`, `SUBTITLE_EN_DIR`, `SUBTITLE_FA_ALIGN`, `SUBTITLE_FA_DIR`, `SUBTITLE_BOX_ALIGN`), or via URL params (`?en_align=left&fa_align=right&fa_dir=rtl&box_align=wide`).
+
 9. Optional: route Deepgram and/or OpenRouter API calls through an HTTP, HTTPS, or SOCKS5 proxy (via `--proxy`, `--proxy-apis`, `--deepgram-proxy`, `--openrouter-proxy`, or `.env` variables `PROXY_URL`, `PROXY_APIS`, `DEEPGRAM_PROXY`, `OPENROUTER_PROXY`):
 
 ```bash
