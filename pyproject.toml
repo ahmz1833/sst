@@ -1,7 +1,7 @@
 [project]
 name = "captioner"
 version = "0.1.0"
-description = "Live English hard-subtitle CLI capturing audio, streaming to Deepgram Nova-3, and updating OBS Text sources over OBS WebSocket v5."
+description = "Live English & Persian HTML subtitle overlay server and GUI via Deepgram Nova-3 and OpenRouter, with optional legacy OBS WebSocket v5 support."
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
 dependencies = [

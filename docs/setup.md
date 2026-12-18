@@ -2,7 +2,7 @@
 
 > **Persian version / نسخه فارسی:** [راهنمای نصب و راه‌اندازی (فارسی)](setup-fa.md)
 
-This guide walks through installing the tool, configuring OBS Studio, setting up audio routing (including Chrome/Google Meet or speaker output), adding API credentials, and running your first live captioning session.
+This guide walks through installing the tool, configuring the HTML subtitle overlay (works with any browser, OBS, vMix, Streamlabs, or screen capture), setting up audio routing (including Chrome/Google Meet or speaker output), adding API credentials, customizing subtitle colors, and running your first live captioning session.
 
 ---
 
@@ -12,9 +12,9 @@ This guide walks through installing the tool, configuring OBS Studio, setting up
 | --- | --- | --- |
 | **Python** | `3.11` – `3.14` | On Linux, use a Python build with Xft/Fontconfig Tk support (system Python `3.14` is configured in `.python-version`) so Persian renders cleanly in the GUI. |
 | **`uv`** | Latest (`0.13+`) | Manages virtual environments and pinned dependencies (`uv.lock`). |
-| **OBS Studio** | **28 or later** | Built-in OBS WebSocket v5 server is required. |
+| **Display / Broadcast tool** | Any modern browser or Browser Source (OBS, vMix, Streamlabs, Wirecast, etc.) | OBS Studio is **not required** by default. Optional legacy OBS WebSocket v5 Text source support can be enabled via `OBS_LEGACY_SUPPORT=true`. |
 | **Audio drivers** | Linux: `libportaudio2` + PipeWire/PulseAudio (`pactl`, `parec`)<br>Windows: PortAudio (bundled in wheel) + VB-Cable / Stereo Mix<br>macOS: PortAudio + virtual loopback (e.g., BlackHole) | `pactl` + `parec` enable Linux output-monitor (`monitor:...`) and Chrome-only (`app:chrome`) capture. |
-| **Persian font** | `Vazirmatn` (recommended) or `Noto Sans Arabic` | Used by the OBS Browser Source and Tkinter GUI preview. |
+| **Persian font** | `Vazirmatn` (recommended) or `Noto Sans Arabic` | Used by the HTML subtitle overlay and Tkinter GUI preview. |
 
 ---
 
@@ -42,41 +42,36 @@ Edit `.env` with your keys:
 
 ```dotenv
 DEEPGRAM_API_KEY=your_deepgram_api_key
-OBS_WEBSOCKET_PASSWORD=your_obs_websocket_password
 OPENROUTER_API_KEY=your_openrouter_api_key
 ```
 
 Notes:
 - `OPENROUTER_API_KEY` is only needed when enabling Persian translation (`--translate`).
+- `OBS_WEBSOCKET_PASSWORD` is **not needed** unless you opt into legacy OBS WebSocket Text sources with `OBS_LEGACY_SUPPORT=true`.
 - The CLI and GUI automatically load `.env` (and also accept `OPENROUTER_API_KEY` from a local `api` file) without overwriting variables already exported in your shell.
-- Optional defaults you can also set in `.env`: `OBS_WEBSOCKET_HOST=127.0.0.1`, `OBS_WEBSOCKET_PORT=4455`, `OBS_CAPTION_SOURCE=Live Captions`, `OBS_TRANSLATION_SOURCE=Live Captions FA`, `OPENROUTER_MODEL=google/gemini-2.5-flash-lite`.
+- Optional HTML subtitle color overrides in `.env`: `SUBTITLE_PRESET`, `SUBTITLE_PAGE_BG`, `SUBTITLE_CARD_BG`, `SUBTITLE_CARD_BORDER`, `SUBTITLE_EN_COLOR`, `SUBTITLE_EN_INTERIM_COLOR`, `SUBTITLE_EN_ACTIVE_COLOR`, `SUBTITLE_FA_COLOR`, `SUBTITLE_SHADOW_COLOR`.
 
 ---
 
-## 4. Configure OBS Studio
+## 4. HTML Subtitle Overlay & Colors (Default, OBS-Agnostic)
 
-### A. Enable OBS WebSocket v5
-1. In OBS Studio 28+, open **Tools → WebSocket Server Settings**.
-2. Check **Enable WebSocket server** (default port `4455`).
-3. Check **Enable Authentication** and set the password matching `OBS_WEBSOCKET_PASSWORD`.
+The captioner runs a local HTTP + SSE overlay server (default port `8765`) with three views:
+- **`http://127.0.0.1:8765/`** — Bilingual overlay showing **both** English (top, LTR) and Persian (bottom, RTL).
+- **`http://127.0.0.1:8765/en`** — English-only HTML overlay.
+- **`http://127.0.0.1:8765/fa`** — Persian-only RTL overlay (`Vazirmatn`).
 
-### B. English Text Source (`Live Captions`)
-1. In OBS **Sources**, click **+** → **Text (FreeType 2)** on Linux/macOS (or **Text (GDI+)** on Windows) and name it **`Live Captions`**.
-2. **Uncheck `Read from file`** (direct text mode is required; preflight rejects file-backed sources).
-3. Style it in OBS (recommended: white text, dark background/outline, lower-third placement, custom width).
-4. On any additional on-air scenes, choose **Add Existing → Live Captions** so every scene shares the same source.
+Open any URL in a regular browser window, a Browser Source (OBS, vMix, Streamlabs, Wirecast — e.g. Width `1600`, Height `260`), or a window capture with a chroma-key background (`--subtitle-preset chroma-green` or `SUBTITLE_PAGE_BG=#00b140`).
 
-### C. Persian / Bilingual Browser Source (Recommended on Linux)
-OBS Studio's Linux `Text (FreeType 2)` plugin lacks full HarfBuzz/RTL shaping. For crisp Persian (`Vazirmatn`) captions:
+You can configure colors via:
+1. **GUI:** Use the **HTML Subtitle Colors** card (presets + live color pickers updated over SSE without reloading).
+2. **CLI / `.env`:** `--subtitle-preset` (`dark`, `light`, `high-contrast`, `transparent`, `chroma-green`) or individual `--subtitle-*` / `SUBTITLE_*` options (`page-bg`, `card-bg`, `card-border`, `en-color`, `en-interim-color`, `en-active-color`, `fa-color`, `shadow-color`).
+3. **URL query parameters:** e.g. `http://127.0.0.1:8765/?page_bg=00b140&en_color=ffffff&fa_color=ffd700&card_bg=rgba(0,0,0,0.8)`.
 
-1. In OBS **Sources**, click **+** → **Browser**.
-2. Set the URL to one of:
-   - **`http://127.0.0.1:8765/fa`** — Persian-only RTL overlay (use alongside your `Live Captions` English Text source).
-   - **`http://127.0.0.1:8765/`** — Bilingual overlay showing **both** English (top, LTR) and Persian (bottom, RTL) together.
-3. Set **Width** to `1600` and **Height** to `260` (transparent background is built in).
-4. Add this existing Browser source to each on-air scene.
-
-*(Alternative if you prefer two OBS Text sources instead of a Browser source: create a second Text source named `Live Captions FA`, uncheck `Read from file`, set its font to **`Vazirmatn`** or **`Noto Sans Arabic`**, and run with `--translate-mode separate`.)*
+### Optional: Legacy OBS WebSocket v5 Text Sources (`OBS_LEGACY_SUPPORT=true`)
+If you specifically want to push text directly into OBS Text sources over OBS WebSocket v5:
+1. Set `OBS_LEGACY_SUPPORT=true` and `OBS_WEBSOCKET_PASSWORD=...` in `.env` (or pass `--obs-legacy-support`).
+2. In OBS Studio 28+, enable **Tools → WebSocket Server Settings** (port `4455`, with authentication).
+3. Create a Text source named **`Live Captions`** (and optionally **`Live Captions FA`** for `--translate-mode separate`) with **`Read from file` unchecked**.
 
 ---
 

@@ -1,4 +1,4 @@
-"""Modern dark-studio Tkinter GUI for the Deepgram-to-OBS live captioner."""
+"""Modern dark-studio Tkinter GUI for the live HTML subtitle captioner."""
 
 from __future__ import annotations
 
@@ -6,10 +6,11 @@ import logging
 import os
 import queue
 import re
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, font as tkfont, messagebox, ttk
+from tkinter import colorchooser, filedialog, font as tkfont, messagebox, ttk
 from typing import Any, Callable
 
 from captioner.audio import (
@@ -32,18 +33,36 @@ from captioner.config import (
     DEFAULT_HOLD_SECONDS,
     DEFAULT_LINE_WIDTH,
     DEFAULT_OBS_HOST,
+    DEFAULT_OBS_LEGACY_SUPPORT,
     DEFAULT_OBS_PORT,
     DEFAULT_OBS_SOURCE,
+    DEFAULT_SUBTITLE_CARD_BG,
+    DEFAULT_SUBTITLE_CARD_BORDER,
+    DEFAULT_SUBTITLE_EN_ACTIVE_COLOR,
+    DEFAULT_SUBTITLE_EN_COLOR,
+    DEFAULT_SUBTITLE_EN_INTERIM_COLOR,
+    DEFAULT_SUBTITLE_FA_DUAL_COLOR,
+    DEFAULT_SUBTITLE_PAGE_BG,
+    DEFAULT_SUBTITLE_SHADOW_COLOR,
     DEFAULT_TRANSLATE_FLOW,
     DEFAULT_TRANSLATE_LINE_WIDTH,
     DEFAULT_TRANSLATE_MODE,
     DEFAULT_TRANSLATE_MODEL,
     DEFAULT_TRANSLATE_OBS_SOURCE,
+    OVERLAY_COLOR_PRESETS,
+    OVERLAY_COLOR_PRESET_NAMES,
+    OverlayColors,
     SecretRedactingFilter,
+    apply_hex_preserving_alpha,
     configure_logging,
+    css_color_to_tk_hex,
     env_secrets,
+    is_transparent_color,
     load_dotenv_if_present,
     load_keyterms,
+    load_overlay_colors_from_env,
+    match_overlay_color_preset,
+    parse_env_bool,
 )
 from captioner.deepgram_client import DeepgramConnector
 from captioner.obs_client import OBSTransport
@@ -186,22 +205,31 @@ def credential_status_summary() -> dict[str, bool]:
 def build_config_from_fields(
     *,
     device_choice: str,
-    obs_host: str,
-    obs_port_raw: str,
-    obs_source: str,
-    line_width_raw: str,
-    hold_seconds_raw: str,
-    keyterms_path: str,
-    final_only: bool,
-    translate: bool,
-    translate_model: str,
-    translate_mode: str,
-    translate_obs_source: str,
-    translate_line_width_raw: str,
+    obs_host: str = DEFAULT_OBS_HOST,
+    obs_port_raw: str = str(DEFAULT_OBS_PORT),
+    obs_source: str = DEFAULT_OBS_SOURCE,
+    line_width_raw: str = str(DEFAULT_LINE_WIDTH),
+    hold_seconds_raw: str = str(DEFAULT_HOLD_SECONDS),
+    keyterms_path: str = "",
+    final_only: bool = False,
+    translate: bool = False,
+    translate_model: str = DEFAULT_TRANSLATE_MODEL,
+    translate_mode: str = DEFAULT_TRANSLATE_MODE,
+    translate_obs_source: str = DEFAULT_TRANSLATE_OBS_SOURCE,
+    translate_line_width_raw: str = str(DEFAULT_TRANSLATE_LINE_WIDTH),
     translate_flow: str = DEFAULT_TRANSLATE_FLOW,
     browser_port: int | None = DEFAULT_BROWSER_PORT,
     browser_en_style: str = DEFAULT_BROWSER_EN_STYLE,
     browser_en_lines_raw: str = str(DEFAULT_BROWSER_EN_LINES),
+    subtitle_page_bg: str = DEFAULT_SUBTITLE_PAGE_BG,
+    subtitle_card_bg: str = DEFAULT_SUBTITLE_CARD_BG,
+    subtitle_card_border: str = DEFAULT_SUBTITLE_CARD_BORDER,
+    subtitle_en_color: str = DEFAULT_SUBTITLE_EN_COLOR,
+    subtitle_en_interim_color: str = DEFAULT_SUBTITLE_EN_INTERIM_COLOR,
+    subtitle_en_active_color: str = DEFAULT_SUBTITLE_EN_ACTIVE_COLOR,
+    subtitle_fa_color: str = "",
+    subtitle_shadow_color: str = DEFAULT_SUBTITLE_SHADOW_COLOR,
+    obs_legacy_support: bool = DEFAULT_OBS_LEGACY_SUPPORT,
     proxy_raw: str = "",
     proxy_deepgram: bool = True,
     proxy_openrouter: bool = True,
@@ -217,12 +245,19 @@ def build_config_from_fields(
     host = obs_host.strip() or DEFAULT_OBS_HOST
     source = obs_source.strip() or DEFAULT_OBS_SOURCE
 
-    try:
-        obs_port = int(obs_port_raw.strip())
-    except ValueError as exc:
-        raise ConfigError(f"OBS Port must be an integer (got '{obs_port_raw}').") from exc
-    if not (1 <= obs_port <= 65535):
-        raise ConfigError(f"OBS Port must be between 1 and 65535 (got {obs_port}).")
+    if obs_legacy_support:
+        try:
+            obs_port = int(obs_port_raw.strip())
+        except ValueError as exc:
+            raise ConfigError(f"OBS Port must be an integer (got '{obs_port_raw}').") from exc
+        if not (1 <= obs_port <= 65535):
+            raise ConfigError(f"OBS Port must be between 1 and 65535 (got {obs_port}).")
+    else:
+        try:
+            parsed_port = int(obs_port_raw.strip())
+            obs_port = parsed_port if (1 <= parsed_port <= 65535) else DEFAULT_OBS_PORT
+        except ValueError:
+            obs_port = DEFAULT_OBS_PORT
 
     try:
         line_width = int(line_width_raw.strip())
@@ -255,6 +290,10 @@ def build_config_from_fields(
     mode = translate_mode.strip() or DEFAULT_TRANSLATE_MODE
     if mode not in ("auto", "browser", "separate", "combined"):
         raise ConfigError(f"Invalid translate mode '{mode}'.")
+    if not obs_legacy_support and translate and mode not in ("auto", "browser"):
+        raise ConfigError(
+            f"Translate mode '{mode}' requires OBS_LEGACY_SUPPORT=true."
+        )
     flow = translate_flow.strip() or DEFAULT_TRANSLATE_FLOW
     if flow not in ("stream", "sentence"):
         raise ConfigError(f"Invalid translate flow '{flow}'.")
@@ -268,6 +307,17 @@ def build_config_from_fields(
         raise ConfigError(f"English HTML Lines must be an integer (got '{browser_en_lines_raw}').") from exc
     if not (1 <= en_lines <= 6):
         raise ConfigError("English HTML Lines must be between 1 and 6.")
+
+    subtitle_colors = OverlayColors(
+        page_bg=subtitle_page_bg,
+        card_bg=subtitle_card_bg,
+        card_border=subtitle_card_border,
+        en_color=subtitle_en_color,
+        en_interim_color=subtitle_en_interim_color,
+        en_active_color=subtitle_en_active_color,
+        fa_color=subtitle_fa_color if subtitle_fa_color.strip() else None,
+        shadow_color=subtitle_shadow_color,
+    )
 
     proxy = normalize_proxy_url(proxy_raw)
     proxy_apis = tuple(
@@ -286,6 +336,7 @@ def build_config_from_fields(
 
     return CaptionerConfig(
         device=device,
+        obs_legacy_support=obs_legacy_support,
         obs_host=host,
         obs_port=obs_port,
         obs_source=source,
@@ -303,6 +354,7 @@ def build_config_from_fields(
         browser_port=browser_port,
         browser_en_style=en_style,
         browser_en_lines=en_lines,
+        subtitle_colors=subtitle_colors,
         proxy=proxy,
         proxy_apis=proxy_apis,
         deepgram_proxy=deepgram_proxy,
@@ -367,10 +419,20 @@ class CaptionerApp:
         logging.getLogger().addHandler(self._gui_log_handler)
 
         cfg = initial_config
+        self._obs_legacy_support: bool = (
+            bool(cfg.obs_legacy_support)
+            if cfg is not None
+            else parse_env_bool("OBS_LEGACY_SUPPORT", default=DEFAULT_OBS_LEGACY_SUPPORT)
+        )
+        init_colors = cfg.subtitle_colors if cfg is not None else load_overlay_colors_from_env()
         self._browser_port: int | None = cfg.browser_port if cfg is not None else DEFAULT_BROWSER_PORT
         self._gui_browser_overlay: BrowserOverlayServer | None = None
         if self._browser_port is not None:
-            overlay = BrowserOverlayServer(host=DEFAULT_BROWSER_HOST, port=self._browser_port)
+            overlay = BrowserOverlayServer(
+                host=DEFAULT_BROWSER_HOST,
+                port=self._browser_port,
+                colors=init_colors,
+            )
             try:
                 overlay.start()
                 overlay.publish(
@@ -379,12 +441,13 @@ class CaptionerApp:
                     translate_enabled=bool(cfg.translate) if cfg is not None else False,
                     english_style=cfg.browser_en_style if cfg is not None else os.environ.get("BROWSER_EN_STYLE", DEFAULT_BROWSER_EN_STYLE),
                     english_max_lines=cfg.browser_en_lines if cfg is not None else DEFAULT_BROWSER_EN_LINES,
+                    colors=init_colors,
                 )
                 self._gui_browser_overlay = overlay
                 self._browser_port = overlay.port
             except OSError as exc:
                 logger.warning(
-                    "Unable to pre-bind OBS Browser Source server on %s:%s (%s).",
+                    "Unable to pre-bind HTML subtitle overlay server on %s:%s (%s).",
                     DEFAULT_BROWSER_HOST,
                     self._browser_port,
                     exc,
@@ -404,6 +467,19 @@ class CaptionerApp:
         self.var_en_lines = tk.StringVar(
             value=str(cfg.browser_en_lines if cfg else os.environ.get("BROWSER_EN_LINES", DEFAULT_BROWSER_EN_LINES))
         )
+
+        self.var_color_preset = tk.StringVar(value=match_overlay_color_preset(init_colors))
+        self.var_color_page_bg = tk.StringVar(value=init_colors.page_bg)
+        self.var_color_card_bg = tk.StringVar(value=init_colors.card_bg)
+        self.var_color_card_border = tk.StringVar(value=init_colors.card_border)
+        self.var_color_en = tk.StringVar(value=init_colors.en_color)
+        self.var_color_en_interim = tk.StringVar(value=init_colors.en_interim_color)
+        self.var_color_en_active = tk.StringVar(value=init_colors.en_active_color)
+        self.var_color_fa = tk.StringVar(value=init_colors.fa_color or "")
+        self.var_color_shadow = tk.StringVar(value=init_colors.shadow_color)
+        self._color_swatches: dict[str, tk.Button] = {}
+        self.combo_mode: ttk.Combobox | None = None
+        self.entry_fa_source: ttk.Entry | None = None
 
         self.var_translate = tk.BooleanVar(value=cfg.translate if cfg else False)
         self.var_translate_model = tk.StringVar(
@@ -546,9 +622,14 @@ class CaptionerApp:
         title_box = ttk.Frame(header)
         title_box.pack(side="left", fill="x", expand=True)
         ttk.Label(title_box, text="Webinar Live Captioner", style="Header.TLabel").pack(anchor="w")
+        subtitle_text = (
+            "Deepgram Nova-3  ·  HTML Overlay + OBS Legacy  ·  OpenRouter Persian"
+            if self._obs_legacy_support
+            else "Deepgram Nova-3  ·  HTML Subtitle Overlay  ·  OpenRouter Persian"
+        )
         ttk.Label(
             title_box,
-            text="Deepgram Nova-3  ·  OBS WebSocket v5  ·  OpenRouter Persian",
+            text=subtitle_text,
             style="Subheader.TLabel",
         ).pack(anchor="w")
 
@@ -582,14 +663,15 @@ class CaptionerApp:
         status_row = ttk.Frame(container)
         status_row.pack(fill="x", pady=(0, 12))
         self._status_pills: dict[str, tuple[tk.Label, tk.Label]] = {}
-        for idx, (key, title) in enumerate(
-            [
-                ("capture", "Capture"),
-                ("deepgram", "Deepgram"),
-                ("obs", "OBS WebSocket"),
-                ("translator", "Translator"),
-            ]
-        ):
+        pill_specs = [
+            ("capture", "Capture"),
+            ("deepgram", "Deepgram"),
+            ("overlay", "HTML Overlay"),
+        ]
+        if self._obs_legacy_support:
+            pill_specs.append(("obs", "OBS Legacy"))
+        pill_specs.append(("translator", "Translator"))
+        for idx, (key, title) in enumerate(pill_specs):
             pill = tk.Frame(status_row, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1)
             pill.pack(side="left", fill="x", expand=True, padx=(0 if idx == 0 else 8, 0))
             tk.Label(pill, text=title, bg=_CARD, fg=_MUTED, font=("TkDefaultFont", 8, "bold")).pack(
@@ -602,6 +684,11 @@ class CaptionerApp:
             lbl = tk.Label(val_row, text="Idle", bg=_CARD, fg=_TEXT, font=("TkDefaultFont", 9, "bold"))
             lbl.pack(side="left", padx=(5, 0))
             self._status_pills[key] = (dot, lbl)
+
+        if self._gui_browser_overlay is not None and self._gui_browser_overlay.is_running:
+            self._set_pill("overlay", _GREEN, f"Port {self._browser_port}")
+        else:
+            self._set_pill("overlay", _MUTED, "Off")
 
         # Two-column workspace
         panes = ttk.Frame(container)
@@ -724,52 +811,48 @@ class CaptionerApp:
 
         self.btn_check_meter = ttk.Button(
             audio_card,
-            text="Check Device & OBS (Private Meter)",
+            text=(
+                "Check Device & OBS (Private Meter)"
+                if self._obs_legacy_support
+                else "Check Audio (Private Meter)"
+            ),
             style="Secondary.TButton",
             command=self.toggle_check_meter,
         )
         self.btn_check_meter.grid(row=3, column=1, sticky="ew", pady=(8, 2))
 
-        # --- Left Card 2: OBS Studio ---
-        obs_card = self._make_card(left_cards, "OBS WebSocket & English Captions")
-        obs_card.columnconfigure(1, weight=1)
-        obs_card.columnconfigure(3, weight=1)
+        # --- Left Card 2: English Captions & HTML Overlay ---
+        en_card = self._make_card(left_cards, "English Captions & HTML Overlay")
+        en_card.columnconfigure(1, weight=1)
+        en_card.columnconfigure(3, weight=1)
 
-        ttk.Label(obs_card, text="OBS Host").grid(row=0, column=0, sticky="w", pady=4, padx=(0, 8))
-        ttk.Entry(obs_card, textvariable=self.var_obs_host).grid(row=0, column=1, sticky="ew", pady=4, padx=(0, 10))
-        ttk.Label(obs_card, text="Port").grid(row=0, column=2, sticky="w", pady=4, padx=(0, 8))
-        ttk.Entry(obs_card, textvariable=self.var_obs_port, width=8).grid(row=0, column=3, sticky="ew", pady=4)
-
-        ttk.Label(obs_card, text="EN Source").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 8))
-        ttk.Entry(obs_card, textvariable=self.var_obs_source).grid(row=1, column=1, columnspan=3, sticky="ew", pady=4)
-
-        ttk.Label(obs_card, text="Width").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 8))
-        ttk.Entry(obs_card, textvariable=self.var_line_width, width=8).grid(
-            row=2, column=1, sticky="ew", pady=4, padx=(0, 10)
+        ttk.Label(en_card, text="Width").grid(row=0, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Entry(en_card, textvariable=self.var_line_width, width=8).grid(
+            row=0, column=1, sticky="ew", pady=4, padx=(0, 10)
         )
-        ttk.Label(obs_card, text="Hold (s)").grid(row=2, column=2, sticky="w", pady=4, padx=(0, 8))
-        ttk.Entry(obs_card, textvariable=self.var_hold, width=8).grid(row=2, column=3, sticky="ew", pady=4)
+        ttk.Label(en_card, text="Hold (s)").grid(row=0, column=2, sticky="w", pady=4, padx=(0, 8))
+        ttk.Entry(en_card, textvariable=self.var_hold, width=8).grid(row=0, column=3, sticky="ew", pady=4)
 
         self.chk_final_only = ttk.Checkbutton(
-            obs_card,
+            en_card,
             text="Finalized segments only (disable live interim text)",
             variable=self.var_final_only,
         )
-        self.chk_final_only.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 2))
+        self.chk_final_only.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 2))
 
-        ttk.Label(obs_card, text="EN HTML").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Label(en_card, text="EN Style").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 8))
         self.combo_en_style = ttk.Combobox(
-            obs_card,
+            en_card,
             textvariable=self.var_en_style,
             values=ENGLISH_OVERLAY_STYLES,
             state="readonly",
             width=12,
         )
-        self.combo_en_style.grid(row=4, column=1, sticky="ew", pady=4, padx=(0, 10))
+        self.combo_en_style.grid(row=2, column=1, sticky="ew", pady=4, padx=(0, 10))
         self.combo_en_style.bind("<<ComboboxSelected>>", self._on_en_browser_changed)
-        ttk.Label(obs_card, text="Lines").grid(row=4, column=2, sticky="w", pady=4, padx=(0, 8))
-        self.entry_en_lines = ttk.Entry(obs_card, textvariable=self.var_en_lines, width=6)
-        self.entry_en_lines.grid(row=4, column=3, sticky="ew", pady=4)
+        ttk.Label(en_card, text="Lines").grid(row=2, column=2, sticky="w", pady=4, padx=(0, 8))
+        self.entry_en_lines = ttk.Entry(en_card, textvariable=self.var_en_lines, width=6)
+        self.entry_en_lines.grid(row=2, column=3, sticky="ew", pady=4)
         self.entry_en_lines.bind("<Return>", self._on_en_browser_changed)
         self.entry_en_lines.bind("<FocusOut>", self._on_en_browser_changed)
 
@@ -777,19 +860,112 @@ class CaptionerApp:
         self._browser_dual_url = f"http://127.0.0.1:{browser_port}/"
         self._browser_en_url = f"http://127.0.0.1:{browser_port}/en"
         self._browser_fa_url = f"http://127.0.0.1:{browser_port}/fa"
-        ttk.Label(obs_card, text="EN URL").grid(row=5, column=0, sticky="w", pady=(4, 0), padx=(0, 8))
-        en_url_row = ttk.Frame(obs_card, style="Card.TFrame")
-        en_url_row.grid(row=5, column=1, columnspan=3, sticky="ew", pady=(4, 0))
-        en_url_row.columnconfigure(0, weight=1)
-        ttk.Label(en_url_row, text=f"127.0.0.1:{browser_port}/en", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(en_card, text="URLs").grid(row=3, column=0, sticky="w", pady=(4, 0), padx=(0, 8))
+        url_row = ttk.Frame(en_card, style="Card.TFrame")
+        url_row.grid(row=3, column=1, columnspan=3, sticky="ew", pady=(4, 0))
+        url_row.columnconfigure(0, weight=1)
+        ttk.Label(
+            url_row,
+            text=f"127.0.0.1:{browser_port}" if self._browser_port is not None else "(disabled)",
+            style="Muted.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        copy_state = "normal" if self._browser_port is not None else "disabled"
         ttk.Button(
-            en_url_row,
-            text="Copy EN",
+            url_row,
+            text="Dual",
             style="Secondary.TButton",
+            state=copy_state,
+            command=lambda: self._copy_url(self._browser_dual_url),
+        ).grid(row=0, column=1, padx=(4, 2))
+        ttk.Button(
+            url_row,
+            text="EN",
+            style="Secondary.TButton",
+            state=copy_state,
             command=lambda: self._copy_url(self._browser_en_url),
+        ).grid(row=0, column=2, padx=2)
+        ttk.Button(
+            url_row,
+            text="FA",
+            style="Secondary.TButton",
+            state=copy_state,
+            command=lambda: self._copy_url(self._browser_fa_url),
+        ).grid(row=0, column=3, padx=(2, 0))
+
+        # --- Left Card 3: HTML Subtitle Colors ---
+        color_card = self._make_card(left_cards, "HTML Subtitle Colors")
+        color_card.columnconfigure(1, weight=1)
+        color_card.columnconfigure(3, weight=1)
+
+        ttk.Label(color_card, text="Preset").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 6))
+        preset_row = ttk.Frame(color_card, style="Card.TFrame")
+        preset_row.grid(row=0, column=1, columnspan=3, sticky="ew", pady=3)
+        preset_row.columnconfigure(0, weight=1)
+        self.combo_color_preset = ttk.Combobox(
+            preset_row,
+            textvariable=self.var_color_preset,
+            values=(*OVERLAY_COLOR_PRESET_NAMES, "custom"),
+            state="readonly",
+            width=14,
+        )
+        self.combo_color_preset.grid(row=0, column=0, sticky="ew")
+        self.combo_color_preset.bind("<<ComboboxSelected>>", self._on_color_preset_selected)
+        ttk.Button(
+            preset_row,
+            text="Reset",
+            style="Secondary.TButton",
+            command=self._reset_colors,
         ).grid(row=0, column=1, padx=(6, 0))
 
-        # --- Left Card 3: Persian Translation ---
+        self._color_field_specs: tuple[tuple[str, str, tk.StringVar, bool], ...] = (
+            ("en_color", "EN Text", self.var_color_en, False),
+            ("fa_color", "FA Text", self.var_color_fa, False),
+            ("en_interim_color", "Interim", self.var_color_en_interim, False),
+            ("en_active_color", "Active", self.var_color_en_active, False),
+            ("card_bg", "Card BG", self.var_color_card_bg, True),
+            ("card_border", "Border", self.var_color_card_border, True),
+            ("page_bg", "Page BG", self.var_color_page_bg, False),
+            ("shadow_color", "Shadow", self.var_color_shadow, True),
+        )
+        self._color_entries: dict[str, ttk.Entry] = {}
+        for idx, (key, label, var, preserve_alpha) in enumerate(self._color_field_specs):
+            row_idx = 1 + (idx // 2)
+            col_base = 0 if (idx % 2 == 0) else 2
+            pad_right = (0, 8) if col_base == 0 else (0, 0)
+            ttk.Label(color_card, text=label).grid(
+                row=row_idx, column=col_base, sticky="w", pady=3, padx=(0, 6)
+            )
+            cell = ttk.Frame(color_card, style="Card.TFrame")
+            cell.grid(row=row_idx, column=col_base + 1, sticky="ew", pady=3, padx=pad_right)
+            cell.columnconfigure(1, weight=1)
+            swatch = tk.Button(
+                cell,
+                text="",
+                width=2,
+                relief="flat",
+                bd=0,
+                highlightbackground=_BORDER,
+                highlightthickness=1,
+                cursor="hand2",
+                command=lambda k=key, lbl=label, v=var, pa=preserve_alpha: self._pick_color(k, lbl, v, pa),
+            )
+            swatch.grid(row=0, column=0, padx=(0, 4), sticky="ns")
+            entry = ttk.Entry(cell, textvariable=var, width=9)
+            entry.grid(row=0, column=1, sticky="ew")
+            entry.bind("<Return>", self._on_colors_changed)
+            entry.bind("<FocusOut>", self._on_colors_changed)
+            self._color_swatches[key] = swatch
+            self._color_entries[key] = entry
+
+        self.lbl_color_status = ttk.Label(
+            color_card,
+            text="Applies live via SSE (hex, rgba, transparent; empty FA = auto)",
+            style="Muted.TLabel",
+        )
+        self.lbl_color_status.grid(row=5, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self._refresh_color_swatches()
+
+        # --- Left Card 4: Persian Translation ---
         tr_card = self._make_card(left_cards, "Persian Translation (OpenRouter)")
         tr_card.columnconfigure(1, weight=1)
         tr_card.columnconfigure(3, weight=1)
@@ -811,52 +987,50 @@ class CaptionerApp:
         )
         self.combo_model.grid(row=1, column=1, columnspan=3, sticky="ew", pady=4)
 
-        ttk.Label(tr_card, text="Mode").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 8))
-        self.combo_mode = ttk.Combobox(
-            tr_card,
-            textvariable=self.var_translate_mode,
-            values=("auto", "browser", "separate", "combined"),
-            state="readonly",
-            width=11,
-        )
-        self.combo_mode.grid(row=2, column=1, sticky="ew", pady=4, padx=(0, 10))
-        ttk.Label(tr_card, text="FA Width").grid(row=2, column=2, sticky="w", pady=4, padx=(0, 8))
+        ttk.Label(tr_card, text="FA Width").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 8))
         self.entry_fa_width = ttk.Entry(tr_card, textvariable=self.var_translate_width, width=8)
-        self.entry_fa_width.grid(row=2, column=3, sticky="ew", pady=4)
-
-        ttk.Label(tr_card, text="FA Source").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 8))
-        fa_src_row = ttk.Frame(tr_card, style="Card.TFrame")
-        fa_src_row.grid(row=3, column=1, columnspan=3, sticky="ew", pady=4)
-        fa_src_row.columnconfigure(0, weight=1)
-        self.entry_fa_source = ttk.Entry(fa_src_row, textvariable=self.var_translate_source)
-        self.entry_fa_source.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        ttk.Label(fa_src_row, text="Flow").grid(row=0, column=1, sticky="w", padx=(0, 6))
+        self.entry_fa_width.grid(row=2, column=1, sticky="ew", pady=4, padx=(0, 10))
+        ttk.Label(tr_card, text="Flow").grid(row=2, column=2, sticky="w", pady=4, padx=(0, 8))
         self.combo_flow = ttk.Combobox(
-            fa_src_row,
+            tr_card,
             textvariable=self.var_translate_flow,
             values=("stream", "sentence"),
             state="readonly",
             width=9,
         )
-        self.combo_flow.grid(row=0, column=2, sticky="e")
+        self.combo_flow.grid(row=2, column=3, sticky="ew", pady=4)
 
-        ttk.Label(tr_card, text="Overlay").grid(row=4, column=0, sticky="w", pady=(6, 2), padx=(0, 8))
-        url_row = ttk.Frame(tr_card, style="Card.TFrame")
-        url_row.grid(row=4, column=1, columnspan=3, sticky="ew", pady=(6, 2))
-        url_row.columnconfigure(0, weight=1)
-        ttk.Label(url_row, text=f"127.0.0.1:{browser_port}/fa", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Button(
-            url_row,
-            text="Copy FA",
-            style="Secondary.TButton",
-            command=lambda: self._copy_url(self._browser_fa_url),
-        ).grid(row=0, column=1, padx=(6, 4))
-        ttk.Button(
-            url_row,
-            text="Copy Dual",
-            style="Secondary.TButton",
-            command=lambda: self._copy_url(self._browser_dual_url),
-        ).grid(row=0, column=2)
+        if self._obs_legacy_support:
+            ttk.Label(tr_card, text="OBS Mode").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 8))
+            self.combo_mode = ttk.Combobox(
+                tr_card,
+                textvariable=self.var_translate_mode,
+                values=("auto", "browser", "separate", "combined"),
+                state="readonly",
+                width=11,
+            )
+            self.combo_mode.grid(row=3, column=1, sticky="ew", pady=4, padx=(0, 10))
+            ttk.Label(tr_card, text="FA Source").grid(row=3, column=2, sticky="w", pady=4, padx=(0, 8))
+            self.entry_fa_source = ttk.Entry(tr_card, textvariable=self.var_translate_source, width=12)
+            self.entry_fa_source.grid(row=3, column=3, sticky="ew", pady=4)
+
+        # --- Optional Legacy OBS Card (only shown when OBS_LEGACY_SUPPORT=true) ---
+        if self._obs_legacy_support:
+            obs_card = self._make_card(left_cards, "OBS WebSocket (Legacy)")
+            obs_card.columnconfigure(1, weight=1)
+            obs_card.columnconfigure(3, weight=1)
+
+            ttk.Label(obs_card, text="OBS Host").grid(row=0, column=0, sticky="w", pady=4, padx=(0, 8))
+            ttk.Entry(obs_card, textvariable=self.var_obs_host).grid(
+                row=0, column=1, sticky="ew", pady=4, padx=(0, 10)
+            )
+            ttk.Label(obs_card, text="Port").grid(row=0, column=2, sticky="w", pady=4, padx=(0, 8))
+            ttk.Entry(obs_card, textvariable=self.var_obs_port, width=8).grid(row=0, column=3, sticky="ew", pady=4)
+
+            ttk.Label(obs_card, text="EN Source").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 8))
+            ttk.Entry(obs_card, textvariable=self.var_obs_source).grid(
+                row=1, column=1, columnspan=3, sticky="ew", pady=4
+            )
 
         # --- Left Card 4: Network Proxy ---
         proxy_card = self._make_card(left_cards, "Network Proxy (HTTP / SOCKS5)")
@@ -970,12 +1144,12 @@ class CaptionerApp:
         )
         self.btn_clear.grid(row=0, column=2, sticky="ew")
 
-        # --- Right Panel: Live OBS Monitor Cards + Console Log ---
+        # --- Right Panel: Live Caption Preview Cards + Console Log ---
         en_preview_frame = tk.Frame(right_col, bg=_CARD, highlightbackground=_BORDER, highlightthickness=1)
         en_preview_frame.pack(fill="x", pady=(0, 10))
         tk.Label(
             en_preview_frame,
-            text="OBS Preview — English",
+            text="Live Preview — English",
             bg=_CARD,
             fg=_MUTED,
             font=("TkDefaultFont", 9, "bold"),
@@ -1005,7 +1179,7 @@ class CaptionerApp:
         fa_badge = shape_persian_for_obs_ft2("فارسی") if self._needs_fa_shaping else "فارسی"
         tk.Label(
             fa_preview_frame,
-            text=f"OBS Preview — Persian ({fa_badge})",
+            text=f"Live Preview — Persian ({fa_badge})",
             bg=_CARD,
             fg=_MUTED,
             font=(self._ui_font, 9, "bold"),
@@ -1065,6 +1239,8 @@ class CaptionerApp:
         scroll.pack(side="right", fill="y")
 
     def _set_pill(self, key: str, color: str, text: str) -> None:
+        if key not in self._status_pills:
+            return
         dot, lbl = self._status_pills[key]
         dot.configure(fg=color)
         lbl.configure(text=text)
@@ -1072,11 +1248,16 @@ class CaptionerApp:
     def _refresh_credentials_badge(self) -> None:
         creds = credential_status_summary()
         dg = "✓" if creds["deepgram"] else "✗"
-        obs_ok = "✓" if creds["obs"] else "✗"
         or_ok = "✓" if creds["openrouter"] else "✗"
-        all_req = creds["deepgram"] and creds["obs"] and (not self.var_translate.get() or creds["openrouter"])
+        if self._obs_legacy_support:
+            obs_ok = "✓" if creds["obs"] else "✗"
+            all_req = creds["deepgram"] and creds["obs"] and (not self.var_translate.get() or creds["openrouter"])
+            label = f"Keys: DG {dg}  OBS {obs_ok}  OR {or_ok}"
+        else:
+            all_req = creds["deepgram"] and (not self.var_translate.get() or creds["openrouter"])
+            label = f"Keys: DG {dg}  OR {or_ok}"
         self._badge_creds.configure(
-            text=f"Keys: DG {dg}  OBS {obs_ok}  OR {or_ok}",
+            text=label,
             fg=_GREEN if all_req else _AMBER,
         )
 
@@ -1119,7 +1300,91 @@ class CaptionerApp:
     def _copy_url(self, url: str) -> None:
         self.root.clipboard_clear()
         self.root.clipboard_append(url)
-        logger.info("Copied OBS Browser Source URL: %s", url)
+        logger.info("Copied HTML subtitle overlay URL: %s", url)
+
+    def _refresh_color_swatches(self) -> None:
+        for key, _label, var, _pa in self._color_field_specs:
+            swatch = self._color_swatches.get(key)
+            if swatch is None:
+                continue
+            raw = var.get().strip()
+            if key == "fa_color" and (not raw or raw.lower() == "auto"):
+                swatch.configure(
+                    bg=DEFAULT_SUBTITLE_FA_DUAL_COLOR,
+                    activebackground=DEFAULT_SUBTITLE_FA_DUAL_COLOR,
+                    fg=_MONITOR,
+                    text="A",
+                )
+                continue
+            if is_transparent_color(raw):
+                swatch.configure(bg=_MONITOR, activebackground=_FIELD, fg=_MUTED, text="∅")
+                continue
+            tk_hex = css_color_to_tk_hex(raw, fallback=_FIELD)
+            swatch.configure(bg=tk_hex, activebackground=tk_hex, fg=_TEXT, text="")
+
+    def _read_overlay_colors(self) -> OverlayColors:
+        fa_raw = self.var_color_fa.get().strip()
+        return OverlayColors(
+            page_bg=self.var_color_page_bg.get(),
+            card_bg=self.var_color_card_bg.get(),
+            card_border=self.var_color_card_border.get(),
+            en_color=self.var_color_en.get(),
+            en_interim_color=self.var_color_en_interim.get(),
+            en_active_color=self.var_color_en_active.get(),
+            fa_color=fa_raw if fa_raw else None,
+            shadow_color=self.var_color_shadow.get(),
+        )
+
+    def _pick_color(self, key: str, label: str, var: tk.StringVar, preserve_alpha: bool) -> None:
+        current = var.get().strip()
+        default_hex = DEFAULT_SUBTITLE_FA_DUAL_COLOR if key == "fa_color" else _ACCENT
+        initial = css_color_to_tk_hex(current, fallback=default_hex)
+        _rgb, chosen_hex = colorchooser.askcolor(
+            color=initial,
+            title=f"Choose {label} Color",
+            parent=self.root,
+        )
+        if not chosen_hex:
+            return
+        next_val = apply_hex_preserving_alpha(chosen_hex, current) if preserve_alpha else chosen_hex.lower()
+        var.set(next_val)
+        self._on_colors_changed()
+
+    def _on_colors_changed(self, _event: tk.Event | None = None) -> None:
+        self._refresh_color_swatches()
+        try:
+            colors = self._read_overlay_colors()
+        except ConfigError as exc:
+            self.lbl_color_status.configure(text=str(exc), foreground=_AMBER)
+            return
+        self.lbl_color_status.configure(
+            text="Applies live via SSE (hex, rgba, transparent; empty FA = auto)",
+            foreground=_MUTED,
+        )
+        self.var_color_preset.set(match_overlay_color_preset(colors))
+        if self._controller is not None and self._controller.is_running:
+            self._controller.set_browser_colors(colors)
+        elif self._gui_browser_overlay is not None:
+            self._gui_browser_overlay.set_colors(colors)
+
+    def _on_color_preset_selected(self, _event: tk.Event | None = None) -> None:
+        name = self.var_color_preset.get().strip().lower()
+        preset = OVERLAY_COLOR_PRESETS.get(name)
+        if preset is None:
+            return
+        self.var_color_page_bg.set(preset.page_bg)
+        self.var_color_card_bg.set(preset.card_bg)
+        self.var_color_card_border.set(preset.card_border)
+        self.var_color_en.set(preset.en_color)
+        self.var_color_en_interim.set(preset.en_interim_color)
+        self.var_color_en_active.set(preset.en_active_color)
+        self.var_color_fa.set(preset.fa_color or "")
+        self.var_color_shadow.set(preset.shadow_color)
+        self._on_colors_changed()
+
+    def _reset_colors(self) -> None:
+        self.var_color_preset.set("dark")
+        self._on_color_preset_selected()
 
     def _clear_log(self) -> None:
         self.txt_log.configure(state="normal")
@@ -1145,16 +1410,26 @@ class CaptionerApp:
         self.btn_clear.configure(state="normal" if (self._controller is not None and self._controller.is_running) else "disabled")
         self.btn_check_meter.configure(
             state="disabled" if live else "normal",
-            text="Stop Private Meter" if meter else "Check Device & OBS (Private Meter)",
+            text=(
+                "Stop Private Meter"
+                if meter
+                else (
+                    "Check Device & OBS (Private Meter)"
+                    if self._obs_legacy_support
+                    else "Check Audio (Private Meter)"
+                )
+            ),
         )
 
         tr_state = "normal" if (tr_enabled and not live) else "disabled"
         tr_ro = "readonly" if (tr_enabled and not live) else "disabled"
         self.combo_model.configure(state=tr_state)
-        self.combo_mode.configure(state=tr_ro)
+        if self.combo_mode is not None:
+            self.combo_mode.configure(state=tr_ro)
         self.combo_flow.configure(state=tr_ro)
         self.entry_fa_width.configure(state=tr_state)
-        self.entry_fa_source.configure(state=tr_state)
+        if self.entry_fa_source is not None:
+            self.entry_fa_source.configure(state=tr_state)
         self.chk_translate.configure(state="disabled" if live else "normal")
 
         proxy_state = "disabled" if live else "normal"
@@ -1183,6 +1458,7 @@ class CaptionerApp:
     def _build_current_config(self) -> CaptionerConfig:
         config = build_config_from_fields(
             device_choice=self.var_device.get(),
+            obs_legacy_support=self._obs_legacy_support,
             obs_host=self.var_obs_host.get(),
             obs_port_raw=self.var_obs_port.get(),
             obs_source=self.var_obs_source.get(),
@@ -1192,13 +1468,21 @@ class CaptionerApp:
             final_only=self.var_final_only.get(),
             translate=self.var_translate.get(),
             translate_model=self.var_translate_model.get(),
-            translate_mode=self.var_translate_mode.get(),
+            translate_mode=self.var_translate_mode.get() if self._obs_legacy_support else "browser",
             translate_obs_source=self.var_translate_source.get(),
             translate_line_width_raw=self.var_translate_width.get(),
             translate_flow=self.var_translate_flow.get(),
             browser_port=self._browser_port,
             browser_en_style=self.var_en_style.get(),
             browser_en_lines_raw=self.var_en_lines.get(),
+            subtitle_page_bg=self.var_color_page_bg.get(),
+            subtitle_card_bg=self.var_color_card_bg.get(),
+            subtitle_card_border=self.var_color_card_border.get(),
+            subtitle_en_color=self.var_color_en.get(),
+            subtitle_en_interim_color=self.var_color_en_interim.get(),
+            subtitle_en_active_color=self.var_color_en_active.get(),
+            subtitle_fa_color=self.var_color_fa.get(),
+            subtitle_shadow_color=self.var_color_shadow.get(),
             proxy_raw=self.var_proxy.get(),
             proxy_deepgram=self.var_proxy_deepgram.get(),
             proxy_openrouter=self.var_proxy_openrouter.get(),
@@ -1237,20 +1521,31 @@ class CaptionerApp:
                 self._ui_queue.put(("meter_error", str(exc)))
                 return
 
-            logger.info(
-                "Check OK: [%s] %s (%d Hz, mono linear16) -> OBS '%s' (%s)",
-                preflight.device.cli_id,
-                preflight.device.name,
-                preflight.sample_rate,
-                preflight.obs_source_info.name,
-                preflight.obs_source_info.input_kind,
-            )
-            if config.translate:
-                fa_target = (
-                    preflight.obs_translation_source_info.name
-                    if preflight.obs_translation_source_info is not None
-                    else config.obs_source
+            if preflight.obs_source_info is not None:
+                logger.info(
+                    "Check OK: [%s] %s (%d Hz, mono linear16) -> OBS '%s' (%s)",
+                    preflight.device.cli_id,
+                    preflight.device.name,
+                    preflight.sample_rate,
+                    preflight.obs_source_info.name,
+                    preflight.obs_source_info.input_kind,
                 )
+            else:
+                logger.info(
+                    "Check OK: [%s] %s (%d Hz, mono linear16) -> HTML overlay",
+                    preflight.device.cli_id,
+                    preflight.device.name,
+                    preflight.sample_rate,
+                )
+            if config.translate:
+                if preflight.effective_translate_mode == "browser" and config.browser_port is not None:
+                    fa_target = f"http://127.0.0.1:{config.browser_port}/fa"
+                elif preflight.obs_translation_source_info is not None:
+                    fa_target = preflight.obs_translation_source_info.name
+                elif preflight.obs_source_info is not None:
+                    fa_target = config.obs_source
+                else:
+                    fa_target = "local preview"
                 logger.info(
                     "Translation check OK: model=%s, mode=%s, target='%s'",
                     config.translate_model,
@@ -1275,7 +1570,8 @@ class CaptionerApp:
             try:
                 capture.start()
             except Exception as exc:
-                preflight.obs_transport.close()
+                if preflight.obs_transport is not None:
+                    preflight.obs_transport.close()
                 self._meter_obs_transport = None
                 self._meter_capture = None
                 self._ui_queue.put(("meter_error", str(exc)))
@@ -1576,4 +1872,10 @@ def main() -> int:
     """Standalone console-script entry point (`captioner-gui`)."""
     load_dotenv_if_present(Path(".env"))
     load_dotenv_if_present(Path("api"), allow_bare_openrouter_key=True)
+    try:
+        parse_env_bool("OBS_LEGACY_SUPPORT", default=DEFAULT_OBS_LEGACY_SUPPORT)
+        load_overlay_colors_from_env()
+    except ConfigError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
     return launch_gui()

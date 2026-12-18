@@ -1,6 +1,6 @@
 # Webinar Live Captioning — Operator Guide
 
-This guide covers setup, pre-flight verification, live operation (`start` / `clear` / `stop`), and outage recovery for the Deepgram-to-OBS live English captioning CLI (`python -m captioner`).
+This guide covers setup, pre-flight verification, live operation (`start` / `clear` / `stop`), HTML subtitle color customization, and outage recovery for the live captioning CLI and GUI (`python -m captioner`). By default the captioner is OBS-agnostic and serves live HTML/SSE overlays; legacy OBS WebSocket v5 Text source integration is optional via `OBS_LEGACY_SUPPORT=true`.
 
 ---
 
@@ -35,9 +35,10 @@ export OBS_WEBSOCKET_PASSWORD="<your-obs-websocket-password>"
 ```
 
 - `OPENROUTER_API_KEY` (only needed when using `--translate`): loaded from environment, `.env`, or a local `api` file (`KEY=VALUE` or bare `sk-or-...` key).
+- `OBS_LEGACY_SUPPORT` (default `false`): set to `true` (or pass `--obs-legacy-support`) to enable legacy OBS WebSocket v5 Text source integration; `OBS_WEBSOCKET_PASSWORD` is only required when enabled.
 - `devices` requires **no** credentials.
-- `check` requires `OBS_WEBSOCKET_PASSWORD` (and `OPENROUTER_API_KEY` if `--translate` is passed; it never makes billable Deepgram or OpenRouter calls).
-- `run` requires `OBS_WEBSOCKET_PASSWORD`, `DEEPGRAM_API_KEY`, and `OPENROUTER_API_KEY` (when `--translate` is passed).
+- `check` requires no Deepgram key (only `OPENROUTER_API_KEY` if `--translate` is passed, plus `OBS_WEBSOCKET_PASSWORD` if `OBS_LEGACY_SUPPORT=true`).
+- `run` requires `DEEPGRAM_API_KEY`, plus `OPENROUTER_API_KEY` (when `--translate` is passed) and `OBS_WEBSOCKET_PASSWORD` (only when `OBS_LEGACY_SUPPORT=true`).
 
 ---
 

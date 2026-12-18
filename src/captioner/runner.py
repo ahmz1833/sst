@@ -28,6 +28,7 @@ from captioner.browser_overlay import (
 from captioner.config import (
     CaptionerConfig,
     ConfigError,
+    OverlayColors,
     require_deepgram_api_key,
     require_obs_password,
     require_openrouter_api_key,
@@ -57,13 +58,13 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class PreflightResult:
-    """Validated local hardware, OBS, and credential preflight state."""
+    """Validated local hardware, optional legacy OBS, and credential preflight state."""
 
     device: AudioDeviceInfo
     sample_rate: int
-    obs_source_info: OBSSourceInfo
-    obs_transport: OBSTransport
-    deepgram_api_key: str | None
+    obs_source_info: OBSSourceInfo | None = None
+    obs_transport: OBSTransport | None = None
+    deepgram_api_key: str | None = None
     obs_translation_source_info: OBSSourceInfo | None = None
     effective_translate_mode: str = "off"
     openrouter_api_key: str | None = None
@@ -83,15 +84,16 @@ class SessionSnapshot:
     dropped_blocks: int
     english_text: str
     persian_text: str
+    obs_enabled: bool = False
 
 
 class CaptionPipeline:
-    """Thread-safe bridge between transcript, translation, timers, and serialized OBSWriter."""
+    """Thread-safe bridge between transcript, translation, timers, HTML overlay, and optional OBSWriter."""
 
     def __init__(
         self,
         state: CaptionState,
-        obs_writer: OBSWriter,
+        obs_writer: OBSWriter | None = None,
         *,
         clock: Callable[[], float] | None = None,
         obs_source: str | None = None,
@@ -104,11 +106,12 @@ class CaptionPipeline:
         browser_overlay: BrowserOverlayServer | None = None,
         browser_en_style: str = DEFAULT_ENGLISH_STYLE,
         browser_en_lines: int = DEFAULT_ENGLISH_MAX_LINES,
+        browser_colors: OverlayColors | None = None,
     ) -> None:
         self.state = state
         self.obs_writer = obs_writer
         self._clock = clock or time.monotonic
-        self._obs_source = obs_source or obs_writer.source_name
+        self._obs_source = obs_source or (obs_writer.source_name if obs_writer is not None else "")
         self.translation_state = translation_state
         self.clause_buffer = clause_buffer
         self.translation_worker = translation_worker
@@ -118,12 +121,18 @@ class CaptionPipeline:
         self._browser_overlay = browser_overlay
         self._browser_en_style = browser_en_style
         self._browser_en_lines = browser_en_lines
+        self._browser_colors = browser_colors if browser_colors is not None else OverlayColors()
         self._lock = threading.Lock()
 
     def set_browser_en_options(self, *, style: str, lines: int) -> None:
         with self._lock:
             self._browser_en_style = style
             self._browser_en_lines = max(1, int(lines))
+        self._sync_browser_overlay()
+
+    def set_browser_colors(self, colors: OverlayColors) -> None:
+        with self._lock:
+            self._browser_colors = colors
         self._sync_browser_overlay()
 
     def _sync_browser_overlay(self) -> None:
@@ -137,6 +146,7 @@ class CaptionPipeline:
             en_utt_words = self.state.utterance_entries
             en_style = self._browser_en_style
             en_lines = self._browser_en_lines
+            colors = self._browser_colors
             fa = self.translation_state.display if self.translation_state is not None else ""
             segs = (
                 [{"id": s.id, "text": s.text} for s in self.translation_state.segments]
@@ -157,6 +167,7 @@ class CaptionPipeline:
             english_utterance_words=en_utt_words,
             english_style=en_style,
             english_max_lines=en_lines,
+            colors=colors,
         )
 
     def _format_fa_for_obs(self, text: str) -> str:
@@ -224,11 +235,12 @@ class CaptionPipeline:
         if clause_to_translate is not None and self.translation_worker is not None:
             self.translation_worker.enqueue(clause_to_translate[0], clause_to_translate[1])
 
-        if self._translate_mode == "combined":
-            if combined_payload is not None:
-                self.obs_writer.submit_for(self._obs_source, *combined_payload)
-        elif update.should_publish:
-            self.obs_writer.submit_for(self._obs_source, update.display, update.revision, update.is_priority)
+        if self.obs_writer is not None:
+            if self._translate_mode == "combined":
+                if combined_payload is not None:
+                    self.obs_writer.submit_for(self._obs_source, *combined_payload)
+            elif update.should_publish:
+                self.obs_writer.submit_for(self._obs_source, update.display, update.revision, update.is_priority)
         if update.should_publish:
             self._sync_browser_overlay()
         return update
@@ -245,16 +257,17 @@ class CaptionPipeline:
                 text, rev = self._combined_display_for_obs()
                 combined_payload = (text, rev, True)
 
-        if self._translate_mode == "combined":
-            if combined_payload is not None:
-                self.obs_writer.submit_for(self._obs_source, *combined_payload)
-        elif self._translate_mode == "separate" and self._translate_obs_source and update.should_publish:
-            self.obs_writer.submit_for(
-                self._translate_obs_source,
-                self._format_fa_for_obs(update.display),
-                update.revision,
-                True,
-            )
+        if self.obs_writer is not None:
+            if self._translate_mode == "combined":
+                if combined_payload is not None:
+                    self.obs_writer.submit_for(self._obs_source, *combined_payload)
+            elif self._translate_mode == "separate" and self._translate_obs_source and update.should_publish:
+                self.obs_writer.submit_for(
+                    self._translate_obs_source,
+                    self._format_fa_for_obs(update.display),
+                    update.revision,
+                    True,
+                )
         if update.should_publish:
             self._sync_browser_overlay()
         return update
@@ -274,26 +287,27 @@ class CaptionPipeline:
                 text, rev = self._combined_display_for_obs()
                 combined_payload = (text, rev, True)
 
-        if self._translate_mode == "combined":
-            if combined_payload is not None:
-                self.obs_writer.submit_for(self._obs_source, *combined_payload)
-        else:
-            if en_update.should_publish:
-                self.obs_writer.submit_for(
-                    self._obs_source, en_update.display, en_update.revision, en_update.is_priority
-                )
-            if (
-                self._translate_mode == "separate"
-                and self._translate_obs_source
-                and fa_update is not None
-                and fa_update.should_publish
-            ):
-                self.obs_writer.submit_for(
-                    self._translate_obs_source,
-                    self._format_fa_for_obs(fa_update.display),
-                    fa_update.revision,
-                    fa_update.is_priority,
-                )
+        if self.obs_writer is not None:
+            if self._translate_mode == "combined":
+                if combined_payload is not None:
+                    self.obs_writer.submit_for(self._obs_source, *combined_payload)
+            else:
+                if en_update.should_publish:
+                    self.obs_writer.submit_for(
+                        self._obs_source, en_update.display, en_update.revision, en_update.is_priority
+                    )
+                if (
+                    self._translate_mode == "separate"
+                    and self._translate_obs_source
+                    and fa_update is not None
+                    and fa_update.should_publish
+                ):
+                    self.obs_writer.submit_for(
+                        self._translate_obs_source,
+                        self._format_fa_for_obs(fa_update.display),
+                        fa_update.revision,
+                        fa_update.is_priority,
+                    )
         if en_update.should_publish or (fa_update is not None and fa_update.should_publish):
             self._sync_browser_overlay()
         return en_update
@@ -314,12 +328,13 @@ class CaptionPipeline:
             if self._translate_mode == "combined":
                 _, combined_rev = self._combined_display()
 
-        if self._translate_mode == "combined":
-            self.obs_writer.submit_for(self._obs_source, "", combined_rev, True)
-        else:
-            self.obs_writer.submit_for(self._obs_source, "", en_update.revision, True)
-            if self._translate_mode == "separate" and self._translate_obs_source and fa_update is not None:
-                self.obs_writer.submit_for(self._translate_obs_source, "", fa_update.revision, True)
+        if self.obs_writer is not None:
+            if self._translate_mode == "combined":
+                self.obs_writer.submit_for(self._obs_source, "", combined_rev, True)
+            else:
+                self.obs_writer.submit_for(self._obs_source, "", en_update.revision, True)
+                if self._translate_mode == "separate" and self._translate_obs_source and fa_update is not None:
+                    self.obs_writer.submit_for(self._translate_obs_source, "", fa_update.revision, True)
 
         self._sync_browser_overlay()
         logger.info("Operator cleared visible captions.")
@@ -342,12 +357,13 @@ class CaptionPipeline:
         if self.translation_worker is not None:
             self.translation_worker.invalidate()
 
-        if self._translate_mode == "combined":
-            self.obs_writer.submit_for(self._obs_source, "", combined_rev, True)
-        else:
-            self.obs_writer.submit_for(self._obs_source, "", en_update.revision, True)
-            if self._translate_mode == "separate" and self._translate_obs_source and fa_update is not None:
-                self.obs_writer.submit_for(self._translate_obs_source, "", fa_update.revision, True)
+        if self.obs_writer is not None:
+            if self._translate_mode == "combined":
+                self.obs_writer.submit_for(self._obs_source, "", combined_rev, True)
+            else:
+                self.obs_writer.submit_for(self._obs_source, "", en_update.revision, True)
+                if self._translate_mode == "separate" and self._translate_obs_source and fa_update is not None:
+                    self.obs_writer.submit_for(self._translate_obs_source, "", fa_update.revision, True)
         self._sync_browser_overlay()
         return en_update
 
@@ -374,6 +390,8 @@ class CaptionPipeline:
 
     def current_displays(self) -> dict[str, tuple[str, int]]:
         with self._lock:
+            if self.obs_writer is None or not self._obs_source:
+                return {}
             if self._translate_mode == "combined":
                 return {self._obs_source: self._combined_display_for_obs()}
             displays: dict[str, tuple[str, int]] = {
@@ -446,7 +464,7 @@ def run_preflight(
     sd_module: Any | None = None,
     obs_transport_factory: Callable[[str, int, str], OBSTransport] | None = None,
 ) -> PreflightResult:
-    """Validate audio device, OBS authentication, and OBS Text inputs before opening paid APIs."""
+    """Validate audio device, credentials, and (if OBS_LEGACY_SUPPORT is enabled) OBS WebSocket inputs."""
     from captioner.browser_overlay import ENGLISH_OVERLAY_STYLES
 
     if config.browser_en_style not in ENGLISH_OVERLAY_STYLES:
@@ -462,24 +480,37 @@ def run_preflight(
         deepgram_proxy=config.deepgram_proxy,
         openrouter_proxy=config.openrouter_proxy,
     )
-    obs_password = require_obs_password()
+    if not config.obs_legacy_support and config.translate and config.translate_mode not in ("auto", "browser"):
+        raise ConfigError(
+            f"Translate mode '{config.translate_mode}' requires legacy OBS WebSocket support. "
+            "Set OBS_LEGACY_SUPPORT=true (or pass --obs-legacy-support), or use --translate-mode browser/auto."
+        )
+
+    obs_password = require_obs_password() if config.obs_legacy_support else None
     deepgram_key = require_deepgram_api_key() if require_deepgram else None
     openrouter_key = require_openrouter_api_key() if (config.translate and require_openrouter) else None
 
     device = resolve_input_device(config.device, sd_module=sd_module)
     sample_rate = select_supported_sample_rate(device, preferred_rate=config.sample_rate, sd_module=sd_module)
 
-    factory = obs_transport_factory or (
-        lambda host, port, pwd: OBSWebSocketTransport(host=host, port=port, password=pwd)
-    )
-    transport = factory(config.obs_host, config.obs_port, obs_password)
-    transport.connect()
-    try:
-        source_info = transport.validate_source(config.obs_source)
-        effective_mode, fa_source_info = _resolve_translation_obs_source(transport, config)
-    except Exception:
-        transport.close()
-        raise
+    transport: OBSTransport | None = None
+    source_info: OBSSourceInfo | None = None
+    fa_source_info: OBSSourceInfo | None = None
+    if config.obs_legacy_support:
+        assert obs_password is not None
+        factory = obs_transport_factory or (
+            lambda host, port, pwd: OBSWebSocketTransport(host=host, port=port, password=pwd)
+        )
+        transport = factory(config.obs_host, config.obs_port, obs_password)
+        transport.connect()
+        try:
+            source_info = transport.validate_source(config.obs_source)
+            effective_mode, fa_source_info = _resolve_translation_obs_source(transport, config)
+        except Exception:
+            transport.close()
+            raise
+    else:
+        effective_mode = "browser" if config.translate else "off"
 
     return PreflightResult(
         device=device,
@@ -578,14 +609,15 @@ class LiveSessionController:
         )
         assert preflight.deepgram_api_key is not None
 
-        # Clear leftover text once on startup before opening paid API streams.
-        try:
-            preflight.obs_transport.set_text(self.config.obs_source, "")
-            if preflight.effective_translate_mode == "separate" and preflight.obs_translation_source_info is not None:
-                preflight.obs_transport.set_text(preflight.obs_translation_source_info.name, "")
-        except Exception:
-            preflight.obs_transport.close()
-            raise
+        # Clear leftover legacy OBS text once on startup before opening paid API streams.
+        if preflight.obs_transport is not None:
+            try:
+                preflight.obs_transport.set_text(self.config.obs_source, "")
+                if preflight.effective_translate_mode == "separate" and preflight.obs_translation_source_info is not None:
+                    preflight.obs_transport.set_text(preflight.obs_translation_source_info.name, "")
+            except Exception:
+                preflight.obs_transport.close()
+                raise
 
         state = CaptionState(
             line_width=self.config.line_width,
@@ -623,14 +655,20 @@ class LiveSessionController:
                     translate_enabled=self.config.translate,
                     english_style=self.config.browser_en_style,
                     english_max_lines=self.config.browser_en_lines,
+                    colors=self.config.subtitle_colors,
                 )
             except OSError as exc:
-                preflight.obs_transport.close()
-                raise OBSSourceError(
-                    f"Unable to bind OBS Browser Source server on {DEFAULT_BROWSER_HOST}:{self.config.browser_port}: {exc}"
+                if preflight.obs_transport is not None:
+                    preflight.obs_transport.close()
+                raise ConfigError(
+                    f"Unable to bind HTML subtitle overlay server on {DEFAULT_BROWSER_HOST}:{self.config.browser_port}: {exc}"
                 ) from exc
         elif self.config.browser_port is not None:
-            browser_overlay = BrowserOverlayServer(host=DEFAULT_BROWSER_HOST, port=self.config.browser_port)
+            browser_overlay = BrowserOverlayServer(
+                host=DEFAULT_BROWSER_HOST,
+                port=self.config.browser_port,
+                colors=self.config.subtitle_colors,
+            )
             owns_browser_overlay = True
             try:
                 browser_overlay.start()
@@ -640,14 +678,20 @@ class LiveSessionController:
                     translate_enabled=self.config.translate,
                     english_style=self.config.browser_en_style,
                     english_max_lines=self.config.browser_en_lines,
+                    colors=self.config.subtitle_colors,
                 )
             except OSError as exc:
-                preflight.obs_transport.close()
-                raise OBSSourceError(
-                    f"Unable to bind OBS Browser Source server on {DEFAULT_BROWSER_HOST}:{self.config.browser_port}: {exc}"
+                if preflight.obs_transport is not None:
+                    preflight.obs_transport.close()
+                raise ConfigError(
+                    f"Unable to bind HTML subtitle overlay server on {DEFAULT_BROWSER_HOST}:{self.config.browser_port}: {exc}"
                 ) from exc
 
-        if browser_overlay is not None and hasattr(preflight.obs_transport, "refresh_browser_sources"):
+        if (
+            browser_overlay is not None
+            and preflight.obs_transport is not None
+            and hasattr(preflight.obs_transport, "refresh_browser_sources")
+        ):
             refreshed = preflight.obs_transport.refresh_browser_sources(browser_overlay.port)
             if refreshed:
                 logger.info("Auto-refreshed OBS Browser Source(s): %s", ", ".join(refreshed))
@@ -660,20 +704,23 @@ class LiveSessionController:
             sd_module=self._sd_module,
         )
 
-        extra_sources = (
-            (preflight.obs_translation_source_info.name,)
-            if preflight.effective_translate_mode == "separate" and preflight.obs_translation_source_info is not None
-            else ()
-        )
         pipeline_ref: list[CaptionPipeline] = []
-        obs_writer = OBSWriter(
-            preflight.obs_transport,
-            self.config.obs_source,
-            extra_sources=extra_sources,
-            coalesce_ms=self.config.coalesce_ms,
-            get_current_displays=lambda: pipeline_ref[0].current_displays(),
-            connected_initially=True,
-        )
+        obs_writer: OBSWriter | None = None
+        if preflight.obs_transport is not None:
+            extra_sources = (
+                (preflight.obs_translation_source_info.name,)
+                if preflight.effective_translate_mode == "separate"
+                and preflight.obs_translation_source_info is not None
+                else ()
+            )
+            obs_writer = OBSWriter(
+                preflight.obs_transport,
+                self.config.obs_source,
+                extra_sources=extra_sources,
+                coalesce_ms=self.config.coalesce_ms,
+                get_current_displays=lambda: pipeline_ref[0].current_displays(),
+                connected_initially=True,
+            )
 
         if self.config.translate:
             assert preflight.openrouter_api_key is not None
@@ -696,7 +743,9 @@ class LiveSessionController:
             if preflight.effective_translate_mode == "separate" and preflight.obs_translation_source_info is not None
             else preflight.obs_source_info
         )
-        if self.config.obs_fa_shape == "on":
+        if target_obs_info is None:
+            shape_fa_for_obs = False
+        elif self.config.obs_fa_shape == "on":
             shape_fa_for_obs = True
         elif self.config.obs_fa_shape == "off":
             shape_fa_for_obs = False
@@ -706,7 +755,7 @@ class LiveSessionController:
         pipeline = CaptionPipeline(
             state,
             obs_writer,
-            obs_source=self.config.obs_source,
+            obs_source=self.config.obs_source if obs_writer is not None else None,
             translation_state=translation_state,
             clause_buffer=clause_buffer,
             translation_worker=translation_worker,
@@ -720,6 +769,7 @@ class LiveSessionController:
             browser_overlay=browser_overlay,
             browser_en_style=self.config.browser_en_style,
             browser_en_lines=self.config.browser_en_lines,
+            browser_colors=self.config.subtitle_colors,
         )
         pipeline_ref.append(pipeline)
 
@@ -765,33 +815,39 @@ class LiveSessionController:
             capture.queue.max_blocks,
             capture.queue.max_blocks * self.config.block_ms,
         )
-        logger.info(
-            "OBS output: %s:%d -> '%s' (%s, read_from_file=False)",
-            self.config.obs_host,
-            self.config.obs_port,
-            preflight.obs_source_info.name,
-            preflight.obs_source_info.input_kind,
-        )
+        if preflight.obs_source_info is not None:
+            logger.info(
+                "OBS legacy output: %s:%d -> '%s' (%s, read_from_file=False)",
+                self.config.obs_host,
+                self.config.obs_port,
+                preflight.obs_source_info.name,
+                preflight.obs_source_info.input_kind,
+            )
         if browser_overlay is not None:
             logger.info(
-                "English Browser Source: %s/en (style=%s, max_lines=%d)",
+                "HTML subtitle overlay: %s/ (dual), %s/en (English, style=%s, max_lines=%d), %s/fa (Persian RTL)",
+                browser_overlay.base_url,
                 browser_overlay.base_url,
                 self.config.browser_en_style,
                 self.config.browser_en_lines,
+                browser_overlay.base_url,
             )
+        elif obs_writer is None:
+            logger.warning("Both HTML overlay server and legacy OBS output are disabled; subtitles will only show locally.")
         if self.config.translate:
             if preflight.effective_translate_mode == "browser" and browser_overlay is not None:
                 fa_target = f"{browser_overlay.base_url}/fa (and {browser_overlay.base_url}/ for dual)"
             elif preflight.obs_translation_source_info is not None:
                 fa_target = preflight.obs_translation_source_info.name
-            else:
+            elif preflight.obs_source_info is not None:
                 fa_target = self.config.obs_source
+            else:
+                fa_target = "local preview"
             logger.info(
-                "Persian translation: enabled via OpenRouter (model=%s, mode=%s, target='%s', obs_ft2_shape=%s)",
+                "Persian translation: enabled via OpenRouter (model=%s, mode=%s, target='%s')",
                 self.config.translate_model,
                 preflight.effective_translate_mode,
                 fa_target,
-                shape_fa_for_obs,
             )
         logger.info(
             "Deepgram config: model=%s, language=%s, endpointing=%dms, keyterms=%d, line_width=%d, hold=%.1fs",
@@ -829,7 +885,8 @@ class LiveSessionController:
             self._last_drop_log_at = 0.0
 
         try:
-            obs_writer.start()
+            if obs_writer is not None:
+                obs_writer.start()
             if translation_worker is not None:
                 translation_worker.start()
             capture.start()
@@ -870,6 +927,12 @@ class LiveSessionController:
         if pipeline is not None:
             pipeline.set_browser_en_options(style=style, lines=lines)
 
+    def set_browser_colors(self, colors: OverlayColors) -> None:
+        with self._lock:
+            pipeline = self._pipeline
+        if pipeline is not None:
+            pipeline.set_browser_colors(colors)
+
     def clear_captions(self) -> None:
         with self._lock:
             pipeline = self._pipeline
@@ -894,6 +957,12 @@ class LiveSessionController:
                 if pipeline.translation_state is not None:
                     fa_text = pipeline.translation_state.display
 
+        obs_enabled = (
+            preflight.obs_transport is not None
+            if preflight is not None
+            else self.config.obs_legacy_support
+        )
+
         return SessionSnapshot(
             running=running,
             deepgram_connected=deepgram.is_connected if deepgram is not None else False,
@@ -903,16 +972,18 @@ class LiveSessionController:
             dropped_blocks=capture.queue.dropped_blocks if capture is not None else 0,
             english_text=en_text,
             persian_text=fa_text,
+            obs_enabled=obs_enabled,
         )
 
     def stop(self) -> None:
-        """Stop capture, invalidate pending results, close Deepgram, and run bounded OBS clear."""
+        """Stop capture, invalidate pending results, close Deepgram, and run bounded cleanup."""
         with self._lock:
             if (
                 not self._running
                 and self._capture is None
                 and self._obs_writer is None
                 and self._deepgram is None
+                and self._browser_overlay is None
             ):
                 return
             self._running = False
@@ -963,7 +1034,7 @@ class LiveSessionController:
                 )
         if obs_writer is not None:
             obs_writer.stop(clear_timeout=1.5)
-        elif preflight is not None:
+        elif preflight is not None and preflight.obs_transport is not None:
             preflight.obs_transport.close()
 
 

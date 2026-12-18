@@ -164,6 +164,7 @@ def test_gui_device_and_config_helpers(monkeypatch, tmp_path: Path) -> None:
     terms.write_text("Deepgram\nOBS Studio\n", encoding="utf-8")
     cfg = build_config_from_fields(
         device_choice=label,
+        obs_legacy_support=True,
         obs_host="127.0.0.1",
         obs_port_raw="4455",
         obs_source="Live Captions",
@@ -178,6 +179,7 @@ def test_gui_device_and_config_helpers(monkeypatch, tmp_path: Path) -> None:
         translate_line_width_raw="38",
     )
     assert cfg.device == "3"
+    assert cfg.obs_legacy_support is True
     assert cfg.keyterms == ("Deepgram", "OBS Studio")
     assert cfg.translate is True
     assert cfg.translate_model == "google/gemini-2.5-flash"
@@ -186,7 +188,7 @@ def test_gui_device_and_config_helpers(monkeypatch, tmp_path: Path) -> None:
     cfg_html = build_config_from_fields(
         device_choice=label,
         obs_host="127.0.0.1",
-        obs_port_raw="4455",
+        obs_port_raw="abc",  # Ignored when obs_legacy_support=False (default)
         obs_source="Live Captions",
         line_width_raw="42",
         hold_seconds_raw="3.0",
@@ -199,13 +201,35 @@ def test_gui_device_and_config_helpers(monkeypatch, tmp_path: Path) -> None:
         translate_line_width_raw="42",
         browser_en_style="word-reveal",
         browser_en_lines_raw="3",
+        subtitle_page_bg="#00b140",
+        subtitle_en_color="#ffffff",
+        subtitle_fa_color="#fde047",
     )
+    assert cfg_html.obs_legacy_support is False
     assert cfg_html.browser_en_style == "word-reveal"
     assert cfg_html.browser_en_lines == 3
+    assert cfg_html.subtitle_colors.page_bg == "#00b140"
+    assert cfg_html.subtitle_colors.en_color == "#ffffff"
+    assert cfg_html.subtitle_colors.fa_color == "#fde047"
+
+    with pytest.raises(ConfigError, match="Invalid CSS color"):
+        build_config_from_fields(
+            device_choice=label,
+            subtitle_en_color="definitely-not-a-color",
+        )
+
+    with pytest.raises(ConfigError, match="OBS_LEGACY_SUPPORT"):
+        build_config_from_fields(
+            device_choice=label,
+            obs_legacy_support=False,
+            translate=True,
+            translate_mode="separate",
+        )
 
     with pytest.raises(ConfigError, match="OBS Port"):
         build_config_from_fields(
             device_choice=label,
+            obs_legacy_support=True,
             obs_host="127.0.0.1",
             obs_port_raw="abc",
             obs_source="Live Captions",
@@ -299,6 +323,7 @@ def test_live_session_controller_with_dual_translation(monkeypatch) -> None:
     transport = FakeOBSTransportWithRefresh()
     cfg = CaptionerConfig(
         device="1",
+        obs_legacy_support=True,
         translate=True,
         translate_mode="separate",
         translate_obs_source="Live Captions FA",
@@ -323,6 +348,7 @@ def test_live_session_controller_with_dual_translation(monkeypatch) -> None:
             snap = controller.tick()
 
         assert snap.running is True
+        assert snap.obs_enabled is True
         assert snap.english_text == "Hello webinar!"
         assert snap.persian_text == "سلام وبینار!"
         assert snap.translate_mode == "separate"
@@ -338,6 +364,107 @@ def test_live_session_controller_with_dual_translation(monkeypatch) -> None:
 
     assert ("Live Captions", "") in transport.sent
     assert ("Live Captions FA", "") in transport.sent
+
+
+def test_live_session_controller_obs_agnostic_default_and_live_colors(monkeypatch) -> None:
+    import json
+
+    from captioner.browser_overlay import BrowserOverlayServer
+    from captioner.config import OVERLAY_COLOR_PRESETS, OverlayColors
+
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg_test")
+    monkeypatch.delenv("OBS_WEBSOCKET_PASSWORD", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or_test")
+
+    class FakeSocket:
+        def __init__(self) -> None:
+            self._handlers = {}
+            self.closed = threading.Event()
+
+        def on(self, event_name, cb) -> None:
+            self._handlers.setdefault(event_name, []).append(cb)
+
+        def send_media(self, message: bytes) -> None:
+            del message
+
+        def send_keep_alive(self, message=None) -> None:
+            del message
+
+        def send_close_stream(self, message=None) -> None:
+            del message
+            self.closed.set()
+
+        def start_listening(self) -> None:
+            for cb in self._handlers.get(EventType.OPEN, []):
+                cb(None)
+            for cb in self._handlers.get(EventType.MESSAGE, []):
+                cb(_dg_final("OBS agnostic captions!"))
+            self.closed.wait(timeout=2.0)
+            for cb in self._handlers.get(EventType.CLOSE, []):
+                cb(None)
+
+    class FakeConnector:
+        @contextmanager
+        def connect(self, **options):
+            del options
+            yield FakeSocket()
+
+    class FakeTranslator:
+        def translate(self, english_text: str, *, context=()) -> str:
+            del english_text, context
+            return "زیرنویس مستقل از OBS!"
+
+        def close(self) -> None:
+            pass
+
+    def fail_if_obs_called(h, p, pwd):
+        raise AssertionError("OBS transport must not be created when obs_legacy_support is False")
+
+    overlay = BrowserOverlayServer(host="127.0.0.1", port=0)
+    overlay.start()
+    try:
+        cfg = CaptionerConfig(
+            device="1",
+            translate=True,
+            browser_port=overlay.port,
+            subtitle_colors=OverlayColors(page_bg="#00b140", en_color="#ffffff"),
+        )
+        assert cfg.obs_legacy_support is False
+        controller = LiveSessionController(
+            cfg,
+            sd_module=FakeSoundDevice(),
+            obs_transport_factory=fail_if_obs_called,
+            deepgram_connector_factory=lambda key: FakeConnector(),
+            translator_factory=lambda key, c: FakeTranslator(),
+            browser_overlay=overlay,
+        )
+        controller.start()
+        try:
+            deadline = time.monotonic() + 2.0
+            snap = controller.get_snapshot()
+            while (not snap.english_text or not snap.persian_text) and time.monotonic() < deadline:
+                time.sleep(0.02)
+                snap = controller.tick()
+
+            assert snap.running is True
+            assert snap.obs_enabled is False
+            assert snap.obs_connected is False
+            assert snap.translate_mode == "browser"
+            assert snap.english_text == "OBS agnostic captions!"
+            assert snap.persian_text == "زیرنویس مستقل از OBS!"
+
+            overlay_state = json.loads(overlay.snapshot_json())
+            assert overlay_state["english"] == "OBS agnostic captions!"
+            assert overlay_state["persian"] == "زیرنویس مستقل از OBS!"
+            assert overlay_state["colors"]["page_bg"] == "#00b140"
+
+            controller.set_browser_colors(OVERLAY_COLOR_PRESETS["light"])
+            overlay_state2 = json.loads(overlay.snapshot_json())
+            assert overlay_state2["colors"] == OVERLAY_COLOR_PRESETS["light"].to_dict()
+        finally:
+            controller.stop()
+    finally:
+        overlay.stop()
 
 
 @pytest.mark.skipif(not os.environ.get("DISPLAY"), reason="Requires X11 DISPLAY (run with xvfb-run)")
@@ -359,6 +486,10 @@ def test_tk_app_mounts_toggles_and_closes_cleanly(monkeypatch) -> None:
     try:
         assert "[1] Webinar Mix" in app.var_device.get()
         assert str(app.combo_model.cget("state")) == "disabled"
+        assert app._obs_legacy_support is False
+        assert "obs" not in app._status_pills
+        assert "overlay" in app._status_pills
+        assert app.combo_mode is None
 
         app.var_translate.set(True)
         app._update_controls_state()
@@ -367,6 +498,10 @@ def test_tk_app_mounts_toggles_and_closes_cleanly(monkeypatch) -> None:
         assert app._fa_font in ("Vazirmatn", "Noto Sans Arabic", "Noto Naskh Arabic", "DejaVu Sans", "TkDefaultFont")
         assert app._gui_browser_overlay is not None and app._gui_browser_overlay.is_running
         assert tuple(app.combo_en_style.cget("values")) == ("combined", "broadcast", "word-reveal", "utterance")
+
+        app.var_color_preset.set("light")
+        app._on_color_preset_selected()
+        assert app._gui_browser_overlay.colors.en_color == "#0f172a"
 
         # Persian preview shapes and Bidi-reorders for X11 Tk 8.6 Xft rendering.
         app._apply_snapshot(

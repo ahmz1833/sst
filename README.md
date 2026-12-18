@@ -1,10 +1,12 @@
 # Live Webinar Captioner
 
-Local Python CLI that captures the webinar speech mix via `sounddevice`, streams audio to Deepgram Nova-3 (`en`, `linear16`), and updates an OBS Text source over OBS WebSocket v5 (`SetInputSettings` with `overlay=True`).
+Local Python CLI and Tkinter desktop control room that captures live speech via `sounddevice` or PulseAudio/PipeWire, streams audio to Deepgram Nova-3 (`en`, `linear16`), optionally translates to Persian via OpenRouter, and serves an **OBS-agnostic HTML/SSE live subtitle overlay** usable in any browser window, browser source (OBS, vMix, Streamlabs, Wirecast), or screen/chroma-key capture.
+
+Optional legacy OBS WebSocket v5 Text source support can still be enabled via `OBS_LEGACY_SUPPORT=true` (disabled by default).
 
 ## Quickstart
 
-1. Install dependencies using `uv` (requires Python 3.11–3.13 and PortAudio):
+1. Install dependencies using `uv` (requires Python 3.11–3.14 and PortAudio):
 
 ```bash
 uv sync
@@ -14,7 +16,8 @@ uv sync
 
 ```bash
 export DEEPGRAM_API_KEY="your_deepgram_api_key_here"
-export OBS_WEBSOCKET_PASSWORD="your_obs_websocket_password_here"
+# Optional: only needed when using --translate
+export OPENROUTER_API_KEY="your_openrouter_api_key_here"
 ```
 
 3. List audio inputs, speaker output monitors, and active application streams (no credentials needed):
@@ -25,7 +28,7 @@ uv run python -m captioner devices
 
 You can pass a hardware input ID (e.g. `19`), an output speaker monitor (`monitor:@DEFAULT_MONITOR@`), or an application-only source such as Google Chrome / Meet (`app:chrome`).
 
-4. Validate audio device, OBS authentication, and the `Live Captions` Text source (no Deepgram call):
+4. Validate audio device and configuration privately (no Deepgram or OBS required):
 
 ```bash
 uv run python -m captioner check --device <ID_OR_NAME>
@@ -37,26 +40,43 @@ uv run python -m captioner check --device <ID_OR_NAME>
 uv run python -m captioner run --device <ID_OR_NAME> --keyterms-file keyterms.example.txt
 ```
 
-6. Optional: show **both English and Persian captions simultaneously** via OpenRouter (defaults to `google/gemini-2.5-flash-lite`, reading `OPENROUTER_API_KEY` from `.env`, `api`, or environment):
-
-```bash
-uv run python -m captioner run --device <ID_OR_NAME> --translate
-```
-
-For clean HTML subtitles in OBS Studio (alongside your `Live Captions` Text source), add an **OBS Browser Source** pointing to:
+6. Open the live HTML subtitle overlay in any browser or streaming tool's Browser Source:
+- `http://127.0.0.1:8765/` — Dual English + Persian overlay
 - `http://127.0.0.1:8765/en` — English-only HTML overlay (styles via `--browser-en-style`: `combined`, `broadcast`, `word-reveal`, `utterance`)
-- `http://127.0.0.1:8765/fa` — Persian RTL overlay (`Vazirmatn`, while English stays in your `Live Captions` Text source)
-- `http://127.0.0.1:8765/` — Dual English + Persian overlay in one Browser Source
+- `http://127.0.0.1:8765/fa` — Persian RTL overlay (`Vazirmatn`)
 
-To change the translation model later or select a layout mode (`auto`, `browser`, `separate`, `combined`):
+7. Optional: show **both English and Persian captions simultaneously** via OpenRouter (defaults to `google/gemini-2.5-flash-lite`, reading `OPENROUTER_API_KEY` from `.env`, `api`, or environment):
 
 ```bash
 uv run python -m captioner run --device <ID_OR_NAME> --translate \
-  --translate-model google/gemini-2.5-flash-lite \
-  --translate-mode browser
+  --translate-model google/gemini-2.5-flash-lite
 ```
 
-7. Optional: route Deepgram and/or OpenRouter API calls through an HTTP, HTTPS, or SOCKS5 proxy (via `--proxy`, `--proxy-apis`, `--deepgram-proxy`, `--openrouter-proxy`, or `.env` variables `PROXY_URL`, `PROXY_APIS`, `DEEPGRAM_PROXY`, `OPENROUTER_PROXY`):
+8. **Customize HTML subtitle colors** (via CLI flags, `.env` `SUBTITLE_*` variables, GUI color pickers/presets, or per-view URL query parameters):
+
+```bash
+# Built-in presets: dark (default), light, high-contrast, transparent, chroma-green
+uv run python -m captioner run --device <ID_OR_NAME> --translate \
+  --subtitle-preset chroma-green
+
+# Custom CSS colors (hex, rgb/rgba, hsl/hsla, named CSS colors, or transparent)
+uv run python -m captioner run --device <ID_OR_NAME> --translate \
+  --subtitle-page-bg transparent \
+  --subtitle-card-bg "rgba(10, 14, 24, 0.9)" \
+  --subtitle-card-border "rgba(255, 255, 255, 0.2)" \
+  --subtitle-en-color "#ffffff" \
+  --subtitle-en-interim-color "#cbd5e1" \
+  --subtitle-en-active-color "#38bdf8" \
+  --subtitle-fa-color "#fde047" \
+  --subtitle-shadow-color "rgba(0, 0, 0, 0.85)"
+```
+
+Per-view URL overrides also work directly in the browser address bar (no `#` encoding needed for hex):
+```text
+http://127.0.0.1:8765/?page_bg=00b140&en_color=ffffff&fa_color=ffd700&card_bg=rgba(0,0,0,0.8)
+```
+
+9. Optional: route Deepgram and/or OpenRouter API calls through an HTTP, HTTPS, or SOCKS5 proxy (via `--proxy`, `--proxy-apis`, `--deepgram-proxy`, `--openrouter-proxy`, or `.env` variables `PROXY_URL`, `PROXY_APIS`, `DEEPGRAM_PROXY`, `OPENROUTER_PROXY`):
 
 ```bash
 # Route only Deepgram through SOCKS5 while keeping OpenRouter direct:
@@ -69,11 +89,14 @@ uv run python -m captioner run --device <ID_OR_NAME> --translate \
   --openrouter-proxy http://127.0.0.1:7890
 ```
 
-Type `c` + Enter to clear visible captions, or press `Ctrl+C` for a bounded final clear and clean shutdown.
+10. Optional: **Legacy OBS WebSocket v5 Text source support** (disabled by default):
+Set `OBS_LEGACY_SUPPORT=true` (and `OBS_WEBSOCKET_PASSWORD=...`) in `.env` or pass `--obs-legacy-support` to push captions directly into OBS Text sources (`--obs-source`, `--translate-mode separate|combined`, `--translate-obs-source`).
+
+Type `c` + Enter to clear visible captions, or press `Ctrl+C` for a clean shutdown.
 
 ## Desktop GUI
 
-Launch the Tkinter control room alongside the CLI (supports device selection, private level meter + OBS check, live English + Persian previews, OpenRouter model switching, clear, and stop):
+Launch the Tkinter control room alongside the CLI (supports device selection, private level meter, live English + Persian previews, live HTML subtitle color pickers & presets, OpenRouter model switching, clear, and stop):
 
 ```bash
 uv run python -m captioner gui
